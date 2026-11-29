@@ -95,7 +95,7 @@ class Signal:
     superseded_by: Optional[str] = None          # id of the fact that updated this one (STO-2800) — kept + annotated
     source_ids: Optional[List[str]] = None        # for a SUMMARY: the signal ids it folded (hierarchical drill-down)
 
-    # Procedural validation gates (STO-2823). A remembered procedure ("deploy with `uv run deploy`")
+    # Procedural validation gates (STO-2823). A remembered procedure ("deploy with `make deploy`")
     # is capture-only until something validates it, so we keep the EVIDENCE (wins/fails) rather than a
     # lossy trust float — ``trust`` is derived from it. Persisted (unlike the in-memory usage counts):
     # a procedure that failed must stay demoted across restarts.

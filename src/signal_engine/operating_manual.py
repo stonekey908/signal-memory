@@ -175,10 +175,12 @@ WHEN THE USER SAYS SOMETHING WORTH REMEMBERING:
   Capture DECISIONS not abandoned exploration; capture mistakes/what-to-avoid; don't restate a fact
   already stored. If store_signals returns 'please_summarise', read those cards with get(source_ids),
   SUMMARISE them and call store_summary(text, source_ids). Cards younger than six hours are never
-  in the batch. Archived cards are KEPT: stats() still counts them, and recall still searches them
+  in the batch. Each listed card carries its importance, uses and age; any under 'consider_keeping'
+  looks like standing reference (where things live, how to run the project): LEAVE it out of
+  source_ids (it stays hot) or make it permanent (re-store with pinned:true + supersedes:[id]). Archived cards are KEPT: stats() still counts them, and recall still searches them
   (they come back marked "archived"), so nothing a summary folds away is lost.
 - Remember MORE than facts-about-the-user: capture COMMANDS, PROCEDURES, and HOW-TOs the user relies
-  on ("deploy with `uv run signal-dumb-mcp`", "run tests with `uv run pytest`", the steps to release),
+  on ("deploy with `make deploy`", "run tests with `make test`", the steps to release),
   and project/task facts. Store these as fact signals with imperative content + keywords (the command,
   the tool) so "how do I run X / deploy Y" recalls the exact step later. This is agent working-memory,
   not just a user profile.
@@ -189,8 +191,9 @@ WHEN THE USER SAYS SOMETHING WORTH REMEMBERING:
   auto-deduped, so only supersede when the VALUE actually changed.)
 - The store_signals reply may include "possible_supersedes": existing cards that MEAN the same fact as
   one you just stored (matched by meaning, not words — so a changed value with different wording is
-  caught even with no system prompt). If it is genuinely the same fact updated, confirm by re-storing
-  with "supersedes":[that id]. Very-high-confidence matches are linked FOR you and reported as
+  caught even with no system prompt). Each carries 'match': "likely replaces" (same fact, new
+  value) or "same topic" (shares the subject, probably NOT a replacement). Confirm a genuine update
+  by re-storing with "supersedes":[that id]; leave a 'same topic' one alone unless the value changed. Very-high-confidence matches are linked FOR you and reported as
   "auto_superseded" — no action needed. This keeps ONE living card per fact (a readable, current wiki).
 - EVERY SAVE IS ALSO A READ. The store_signals reply may include "related": the titles of up to three
   cards ALREADY in memory on the same subject as what you just stored. Read one with get([id]) before
@@ -274,7 +277,7 @@ WHEN YOU NEED TO RECALL:
   unmarked fact needs no such hedge.
 
 WHEN YOU REUSE A REMEMBERED PROCEDURE (close the loop — this is how memory stays TRUSTWORTHY):
-- Memory stores HOW-TOs: commands, tool choices, fixes ("deploy with `uv run deploy --prod`", "when
+- Memory stores HOW-TOs: commands, tool choices, fixes ("deploy with `make deploy PROD=1`", "when
   the import error hits, pin the version"). These go STALE — a flag changes, a tool moves, a "fix"
   turns out not to fix it. So when you ACT on a remembered procedure, report what happened:
   procedure_outcome(ids, "worked" | "failed"). ids = the card(s) you actually acted on.

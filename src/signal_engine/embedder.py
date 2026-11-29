@@ -55,7 +55,7 @@ class LocalEmbedder:
 
     No API key, no network, runs on the Mac. Default ``all-MiniLM-L6-v2`` is small (~90MB,
     384-dim) and fast. The model loads lazily on first use so importing this module stays cheap
-    and keyless. Requires the ``local`` extra (``uv sync --extra local``).
+    and keyless. Requires the sentence-transformers package (the ``local`` extra).
 
     Note: embeddings are NOT interchangeable with OpenAI's (different dimensions), so a store
     built with one embedder must not be reused with another — pick one per memory store.

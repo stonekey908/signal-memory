@@ -24,9 +24,19 @@ nothing you store leaves your computer.
 ## Requirements
 
 - Claude Code (terminal, or the Code tab in the Claude desktop app).
-- [`uv`](https://docs.astral.sh/uv/getting-started/installation/), the Python package manager. If you
-  do not have Python, uv fetches it for you.
+- **Python 3.10 or newer, available as `python3` on your PATH.** The memory server is plain Python with
+  no other packages, so nothing else is needed. If `python3` is older, the server stops at start and
+  says so.
 - macOS or Linux. Windows should work but has not been tested yet.
+
+## What the plugin runs
+
+One thing: `python3 plugin/launch.py`, from the plugin's own folder. That file picks your project
+folder, then starts the memory server (`src/signal_engine`, shipped as readable source) with the same
+Python. The plugin **installs nothing, downloads nothing and sends nothing**: no package manager, no
+background job, no network access. The server is given a short, fixed list of settings from your
+environment (paths, locale, model cache location, the plugin's own options), never your API keys or
+tokens.
 
 ## Install
 
@@ -39,15 +49,39 @@ Then restart Claude Code.
 
 ## The first session
 
-1. **Memory starts in a few seconds** with keyword search, so you can use it straight away.
-2. **Full search installs in the background.** It downloads about 800 MB of libraries and a 90 MB
-   model, once. From your next session, recall also searches by meaning.
-3. **Your agent sets itself up.** On a new project it chooses a sensible setup, tells you what it chose,
+1. **Memory starts straight away** with keyword search (words and names).
+2. **Your agent sets itself up.** On a new project it chooses a sensible setup, tells you what it chose,
    and starts saving.
 
-If you would rather not download that much, turn **Full search** off in the plugin's settings
-(`/plugin`, then configure Signal Memory). Memory then stays on keyword search, which is weaker but
-still useful.
+## Full search (optional, manual)
+
+Full search also ranks cards by meaning, using a small model that runs on your computer. It is **off
+by default**, and the plugin never installs or downloads it for you. To turn it on:
+
+1. Install the library for the same `python3` the plugin uses (about 800 MB with its dependencies):
+
+   ```bash
+   python3 -m pip install --user sentence-transformers
+   ```
+
+   If your Python refuses with "externally-managed-environment" (Homebrew and some Linux Pythons do),
+   install it into whatever Python you manage packages for, and make sure that Python is the
+   `python3` Claude Code finds on its PATH.
+
+2. Save the model (`all-MiniLM-L6-v2`, about 90 MB) once. This is the only step that uses the
+   internet:
+
+   ```bash
+   python3 -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+   ```
+
+3. Turn **Full search** on in the plugin's settings (`/plugin`, then configure Signal Memory) and
+   start a new session.
+
+The server runs with the model libraries set to offline, so it only uses a model already saved on
+your computer. If full search is on but the library is missing, memory uses keyword search and says
+why in the server's log; if the model is missing, recall reports `embedder_error` and keeps working on
+keywords. Search results always say which ran (`ranked: "hybrid"` or `"keyword"`).
 
 ## Tested
 
@@ -60,7 +94,7 @@ through real Claude Code sessions, including clean installs from this repository
 |---|---|
 | Each project's memory | `<your project>/.signal_engine/memory.json` |
 | Its settings | `<your project>/.signal_engine/memory.json.config.json` |
-| The plugin's own install and logs | Claude Code's plugin data folder for Signal Memory |
+| Memory when no project folder is known | Claude Code's plugin data folder for Signal Memory |
 
 Add `.signal_engine/` to your project's `.gitignore` unless you want memory committed with the code.
 Memory is plain JSON: you can read it, back it up or delete it like any other file.
@@ -82,12 +116,14 @@ downloaded and when. Licence: MIT.
 
 ## Troubleshooting
 
-- **Memory never switches to full search.** Read `install.log` in the plugin's data folder; it records
-  every install step and any failure. Sessions keep working on keyword search meanwhile.
-- **The server does not start.** Check that `uv --version` works in a terminal, then restart Claude
-  Code.
+- **Memory never switches to full search.** Check that `python3 -c "import sentence_transformers"`
+  works in a terminal, that step 2 above saved the model, and that Full search is on. The server
+  writes the reason it fell back to its log (`claude --debug`, or `/mcp` in Claude Code).
+- **The server does not start.** Check that `python3 --version` prints 3.10 or newer, then restart
+  Claude Code.
 
 ## Uninstall
 
 `/plugin uninstall signal-memory@signal-engine`. Your project memory files are not touched; delete
-the `.signal_engine` folders yourself if you want them gone.
+the `.signal_engine` folders yourself if you want them gone. If you installed sentence-transformers or
+saved the model for full search, remove them the same way you added them.

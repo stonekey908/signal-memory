@@ -51,7 +51,7 @@ class Memory:
                 from signal_engine.embedder import LocalEmbedder
             except Exception as exc:                       # pragma: no cover - env-specific
                 raise RuntimeError(
-                    "Local embeddings need the 'local' extra: uv sync --extra store --extra local "
+                    "Local embeddings need the sentence-transformers package installed for this Python "
                     "(or pass embed='none' to route on manifests only)."
                 ) from exc
             embedder = LocalEmbedder(embed_model)

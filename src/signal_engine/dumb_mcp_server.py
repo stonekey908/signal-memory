@@ -5,16 +5,15 @@ ships OPERATING_MANUAL as the server's ``instructions`` so the connecting agent 
 knows how to extract / route / summarise. ZERO LLM calls here, no embedder — the agent's own model
 does the thinking, for free.
 
-Run:  uv run --extra local signal-memory-mcp
-Register:  claude mcp add signal-memory --env SIGNAL_DUMB_EMBED=local -- uv run --extra local signal-memory-mcp
-
-Keep the env var + extra: without them there is no on-device embedder, and search degrades to
+Run:  python -m signal_engine.dumb_mcp_server (with src on the path), or the signal-memory-mcp script.
+Set SIGNAL_DUMB_EMBED=local and install sentence-transformers for full search: without them there is no on-device embedder, and search degrades to
 keyword-only ranking (reported as ``ranked: "keyword"`` in every search response).
 """
 
 from __future__ import annotations
 
 import json
+import time
 import sys
 from typing import Optional
 
@@ -205,7 +204,7 @@ TOOLS = [
                     "LIFECYCLE DIALS (the only things guided locks): decay_half_life (how fast old unused memory "
                     "fades), hot_cap, cards_per_summary, pin_threshold, behavioural_pin_boost, usage_boost, "
                     "dedup_threshold (raise it for coding facts where filenames/versions look alike but differ), "
-                    "lex_weight, entity_weight, recency_weight, narrow_k, broad_k, wiki_link. autonomy='guided' "
+                    "lex_weight, entity_weight, recency_weight, narrow_k, broad_k, wiki_link, wiki_surface_sim (how similar by meaning a stored card must be to be offered as a 'likely replaces' supersede; raise it if suggestions are noise). autonomy='guided' "
                     "(default, predictable) | 'auto' (self-manage, retune freely). user_requested=true means the "
                     "HUMAN explicitly asked for THIS change: it applies even a guided-locked dial and lifts a soft "
                     "lock, without switching mode — set it ONLY on a direct user instruction, never for your own "
@@ -223,7 +222,8 @@ TOOLS = [
          "usage_boost": {"type": "number"}, "lex_weight": {"type": "number"},
          "entity_weight": {"type": "number"}, "recency_weight": {"type": "number"},
          "narrow_k": {"type": "integer"}, "broad_k": {"type": "integer"},
-         "wiki_link": {"type": "boolean"}, "lock": {}, "unlock": {"type": "array"}}}},
+         "wiki_link": {"type": "boolean"}, "wiki_surface_sim": {"type": "number"},
+         "lock": {}, "unlock": {"type": "array"}}}},
     {"name": "use_scope",
      "description": "Situational (multi-project / swarm) — Switch which memory (scope) this session uses, on the fly — for an agent or orchestrator "
                     "working across several things. scope=<name> gives the shared brain for that thing (a swarm "
@@ -283,6 +283,13 @@ TOOLS = [
 # those problems. So the first tool call of a process carries the operating protocol back with it,
 # once. Costs nothing until memory is actually used, and cannot be truncated away.
 _oriented = False
+# Re-orientation after a long gap. Two field reports (Oct 2026) said the same thing: the agent ran
+# the connect ritual, used memory well, then STOPPED after its conversation was compacted — no
+# recall before choosing an approach, no saves. The server cannot see a compaction, but it can see
+# a long silence, and the first result after one is a channel the agent is certainly reading.
+# One short nudge, not the protocol again.
+REORIENT_AFTER_SECONDS = 20 * 60
+_last_call_at = 0.0
 
 _mems: dict = {}
 _active_path: Optional[str] = None
@@ -410,7 +417,16 @@ def handle_message(msg: dict, memory=_memory) -> Optional[dict]:
                 out = m.procedure_outcome(args.get("ids") or [], args.get("outcome", ""))
             else:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
-            global _oriented
+            global _oriented, _last_call_at
+            now = time.time()
+            idle = now - _last_call_at if _last_call_at else 0.0
+            _last_call_at = now
+            if _oriented and idle >= REORIENT_AFTER_SECONDS and isinstance(out, dict):
+                out["reorientation"] = (
+                    f"{int(idle // 60)} min since your last memory call — a compaction, a break, or a "
+                    "new task. The rules still apply: before_you_start(doing) or recall(query) BEFORE "
+                    "choosing an approach or stating what the user wants; store_signals as decisions "
+                    "are made; say in one line what you recalled or saved.")
             if not _oriented and isinstance(out, dict):
                 _oriented = True
                 # Field report (2026-09-26): with the COMPLETE 19KB manual attached here, "do this

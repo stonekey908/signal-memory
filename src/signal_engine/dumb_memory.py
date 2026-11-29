@@ -61,6 +61,8 @@ _RELATED_MAX = 3              # store_signals(): titles of existing cards on the
 _RELATED_BATCH_MAX = 5        # ...only for a hand-written batch, never a bulk import
 _UNCONSULTED_NAMED = 5        # the imbalance note NAMES this many unread cards, closest first
 _ORIENT_RULES_MAX = 12        # first reply of a session: titles of the standing rules, no bodies
+_FOLD_KEEP_IMPORTANCE = 0.7   # a fold-batch card with its OWN importance this high, or recalled
+_FOLD_KEEP_USES = 2           # this often, is flagged as standing reference, not silently archived
 _BAR_COMMON_SHARE = 0.25      # a word on the title/keywords of more than a quarter of the cards (a
                               # person's name, "decision") cannot carry a match on its own: field
                               # report 2026-10-02, "matched on 'Nick' and 'MCP'" (Nick 30%)
@@ -97,6 +99,7 @@ _CONFIGURABLE = {
     "dedup_threshold": float, "lex_weight": float, "entity_weight": float, "recency_weight": float,
     "wiki_link_sim": float, "narrow_k": int, "broad_k": int, "relevance_floor": float, "relevance_coverage": float,
     "trust_weight": float, "retire_after_failures": int, "fold_min_age_hours": float,
+    "wiki_surface_sim": float,
 }
 
 
@@ -111,7 +114,7 @@ def _words(t):
 _MIN_ONE = {"hot_cap", "cards_per_summary", "narrow_k", "broad_k", "retire_after_failures"}
 _UNIT = {"dedup_threshold", "lex_weight", "entity_weight", "recency_weight",
          "trust_weight", "behavioural_pin_boost", "usage_boost", "wiki_link_sim",
-         "relevance_floor", "relevance_coverage"}
+         "relevance_floor", "relevance_coverage", "wiki_surface_sim"}
 # pin_threshold is compared against a card's UNCAPPED importance (STO-2847), which can exceed 1.0 when
 # boosts stack (base + behavioural + usage + policy + trust). So it is NOT a [0,1] unit dial — it may
 # go above 1.0 to be more selective (and split cards a bad policy pinned). Ceiling comfortably above
@@ -178,7 +181,7 @@ def _age_days(ts: str, now=None) -> Optional[float]:
 #
 # Patterns are chosen for PRECISION over recall: a vendor-prefixed key is unambiguous, so it is
 # matched anywhere; a generic "token = ..." only counts with an assignment AND a long opaque value,
-# so "the deploy token lives in 1Password" and "run tests with uv run pytest" are untouched. This
+# so "the deploy token lives in 1Password" and "run tests with make test" are untouched. This
 # guard is a floor against the obvious accident, NOT a DLP system — see tests/test_secret_guard.py.
 _SECRET_PATTERNS = [
     # Vendor-prefixed keys are unambiguous, so they are matched anywhere and replaced whole.
@@ -261,7 +264,7 @@ def _missing_labels(s: Signal) -> list:
 
 def _snip(text: str, limit: int = _SNIPPET) -> str:
     """Cut ``text`` to about ``limit`` chars for skimming — but never inside a backtick span, so a
-    command ("run `uv run --extra dev pytest`") survives the cut intact. Field report: recall
+    command ("run `make test PYTEST_ARGS=-x`") survives the cut intact. Field report: recall
     truncated card bodies "at roughly a sentence", so "what command do I run" needed a second call."""
     if len(text) <= limit:
         return text
@@ -357,7 +360,11 @@ _BAR_FILLER = frozenset(
     "here there now again some any more most other such each both either anything everything "
     "something nothing let lets sure maybe else out above below ahead going gone goes went see say "
     "said tell told know think thought thing things stuff cant dont doesn isn aren wasn won didn "
-    "couldn shouldn wouldn whilst while ok".split())
+    "couldn shouldn wouldn whilst while ok "
+    # Pronouns and time-fillers (field report, Oct 2026): "What's the weather like where they
+    # live?" counted "they" and "like" as topic words, so the one real word was a quarter of the
+    # evidence and the Home card missed the bar.
+    "they them we you me us like today tonight tomorrow yesterday".split())
 
 
 def _stem(t: str) -> str:
@@ -509,7 +516,7 @@ class DumbMemory:
                  entity_weight: float = 0.3, recency_weight: float = 0.2,
                  importance_policy: Optional[dict] = None,
                  wiki_link: bool = False, wiki_link_sim: float = 0.86,
-                 wiki_surface_sim: float = 0.6, wiki_tok_overlap: float = 0.2,
+                 wiki_surface_sim: float = 0.75, wiki_tok_overlap: float = 0.2,
                  wiki_surface_floor: float = 0.35, wiki_surface_overlap: float = 0.5,
                  trust_weight: float = 0.4, retire_after_failures: int = 3,
                  relevance_floor: float = 0.45, relevance_coverage: float = 0.3,
@@ -815,6 +822,10 @@ class DumbMemory:
                 result["auto_superseded"] = wiki["auto_superseded"]
             if wiki.get("possible_supersedes"):
                 result["possible_supersedes"] = wiki["possible_supersedes"]
+                result["supersede_note"] = (
+                    "'likely replaces' = the same fact with a new value: confirm by re-storing "
+                    "with supersedes:[id]. 'same topic' = shares the subject, probably NOT a "
+                    "replacement: link it only if the value genuinely changed.")
         # EVERY WRITE IS ALSO A READ (field report, 2026-09-29). An agent that never recalls still
         # reads its save replies, so the reply names what memory already holds on the same subject.
         # Titles only — full text would take a 13-char reply to ~2,250 — and behind the same
@@ -835,15 +846,47 @@ class DumbMemory:
             # Ids and titles only (field report 2026-10-02: the full cards made this reply 7,700 to
             # 11,500 chars every time). The text is one get(source_ids) away, read only when
             # summarising — not carried on a save reply that is mostly about something else.
-            result["please_summarise"] = {
-                "instruction": ("Memory is over capacity. Read these cards with get(source_ids), "
-                                "summarise them into one concise paragraph, then call "
-                                "store_summary(text, source_ids). They are archived, not deleted: "
-                                "kept, and reachable through the summary."),
-                "cards": [{"id": s.signal_id, "title": s.title} for s in batch],
-                "source_ids": [s.signal_id for s in batch],
-            }
+            result["please_summarise"] = self._fold_request(batch)
         return result
+
+    def _fold_request(self, batch) -> dict:
+        """The 'please_summarise' payload: ids and titles (never the text — field report 2026-10-02),
+        plus, per card, what the agent needs to judge it. Field report (Oct 2026): a fold archived the
+        foundational "where things live" card — old, general, rarely recalled, so its decayed
+        importance was the lowest in the tier, which is exactly what the fold selects. The agent
+        could not tell, and nothing said leaving a card out was allowed (it always was: whatever is
+        not passed to store_summary stays hot). Now each card carries its own importance, uses and
+        age; standing-reference lookalikes are listed under 'consider_keeping'. The engine does not
+        decide for the agent — pins stay explicit."""
+        cards, keep = [], []
+        for s in batch:
+            uses = self._access.get(s.signal_id, 0)
+            age = _age_days(getattr(s, "created_at", "") or "")
+            card = {"id": s.signal_id, "title": s.title,
+                    "importance": round(float(s.importance_base or 0.0), 2), "uses": uses,
+                    "age_days": (round(age, 1) if age is not None else None)}
+            if (s.importance_base or 0.0) >= _FOLD_KEEP_IMPORTANCE or uses >= _FOLD_KEEP_USES:
+                keep.append(s.signal_id)
+                card["looks_like_reference"] = True
+            cards.append(card)
+        out = {
+            "instruction": ("Memory is over capacity. Read these cards with get(source_ids), "
+                            "summarise them into one concise paragraph, then call "
+                            "store_summary(text, source_ids). They are archived, not deleted: "
+                            "kept, and reachable through the summary. You may LEAVE IDS OUT of "
+                            "source_ids: anything left out stays hot and is offered again later."),
+            "cards": cards,
+            "source_ids": [s.signal_id for s in batch],
+        }
+        if keep:
+            out["consider_keeping"] = keep
+            out["consider_keeping_note"] = (
+                f"{len(keep)} card(s) look like standing reference (importance >= "
+                f"{_FOLD_KEEP_IMPORTANCE} or recalled {_FOLD_KEEP_USES}+ times): where things live, "
+                "how to run the project. A fresh session reads these first. Either leave them out "
+                "of source_ids, or make them permanent: re-store with pinned:true and "
+                "supersedes:[id]. Do not fold a card you would want on day one.")
+        return out
 
     @staticmethod
     def _subject_of(cards) -> str:
@@ -1083,16 +1126,22 @@ class DumbMemory:
                     continue                                   # need a shared entity/topic anchor
                 cos = _cosine(sv, self._emb_cache[o.signal_id])
                 ov = _jaccard(stoks, otoks)
-                # high cosine, OR moderate cosine + high topic overlap (the changed-value case)
-                if cos >= self.wiki_surface_sim or (cos >= self.wiki_surface_floor
-                                                    and ov >= self.wiki_surface_overlap):
-                    scored.append((cos, ov, o))
+                # Two tiers, labelled so the agent can tell them apart (field report, Oct 2026:
+                # similarity-only matches at 0.64-0.67 were offered as supersedes and were wrong
+                # twice; the one at 0.79 was right). HIGH cosine = "likely replaces". MODERATE
+                # cosine + heavy topic overlap = the changed-value path ("Fly.io" -> "Railway"
+                # scores only ~0.46 on short strings) = "same topic" — not necessarily a
+                # replacement. Similarity-only below wiki_surface_sim is not shown at all.
+                if cos >= self.wiki_surface_sim:
+                    scored.append((cos, ov, o, "likely replaces"))
+                elif cos >= self.wiki_surface_floor and ov >= self.wiki_surface_overlap:
+                    scored.append((cos, ov, o, "same topic"))
             if not scored:
                 continue
             scored.sort(key=lambda t: t[0], reverse=True)
-            possible[s.signal_id] = [{"id": o.signal_id, "title": o.title, "sim": round(c, 3)}
-                                     for c, _, o in scored[:3]]
-            top_cos, top_ov, top_old = scored[0]
+            possible[s.signal_id] = [{"id": o.signal_id, "title": o.title, "sim": round(c, 3), "match": b}
+                                     for c, _, o, b in scored[:3]]
+            top_cos, top_ov, top_old, _ = scored[0]
             second = scored[1][0] if len(scored) > 1 else 0.0
             if (top_cos >= self.wiki_link_sim and top_ov >= self.wiki_tok_overlap
                     and top_cos - second >= 0.03):             # unambiguous single winner only
@@ -1383,8 +1432,8 @@ class DumbMemory:
             f"The local embedder is configured but could not load ({self._embed_failed}). Search is "
             "running on keywords + entities only, which is weaker. Usually this is no internet on "
             "first run (the ~90MB model downloads once), a proxy/firewall blocking huggingface.co, "
-            "or the 'local' extra not installed. Fix: run once with internet, or reinstall with "
-            "uv sync --extra store --extra local.")}
+            "or sentence-transformers not installed. Fix: install sentence-transformers and save the "
+            "model once with internet (see the README), then start a new session.")}
 
     def _rank_mode(self, query: str) -> str:
         """Which ranking actually ran, so a degraded install is VISIBLE instead of silent:
@@ -1605,7 +1654,7 @@ class DumbMemory:
 
         It is also genuinely more than an alias: starting something needs BOTH halves, which used to
         be two calls plus knowing to make them —
-          standing_rules  the pinned staples that always apply ("always use uv", "personal commit
+          standing_rules  the pinned staples that always apply ("always use make", "personal commit
                           email"), regardless of the task;
           about_this      what memory holds about this specific piece of work, relevance-barred, so
                           an unrelated store says so instead of padding the answer.
