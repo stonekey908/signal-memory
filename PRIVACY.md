@@ -33,6 +33,11 @@ credentials set in your shell are never passed to it, and it makes no network co
 
 Memory refuses to keep secrets: an obvious API key, token, password or private key in anything your
 agent tries to store is replaced with `[redacted]` before it is written, and your agent is told.
+That covers cards, summaries, agent profiles and settings.
+
+This is a safety net, not a guarantee. It recognises well-known key formats and long values set
+against a name such as `token` or `password`. A short password or an unusual format can get
+through, so treat a memory file like any other file in your project.
 
 ## Deleting your data
 

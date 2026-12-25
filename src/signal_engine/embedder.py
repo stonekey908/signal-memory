@@ -1,9 +1,8 @@
 """Pluggable embedder — turns text into vectors for semantic (meaning) search.
 
 ``MockEmbedder`` (deterministic, no key) for tests; ``LocalEmbedder`` (on-device, no key) for the
-product; ``OpenAIEmbedder`` lives in ``openai_embedder`` (benchmark path, needs a key). Same
-interface, swap freely. This module must stay free of API clients and credentials: it ships in the
-plugin.
+product. Same interface, swap freely. This module must stay free of API clients and credentials:
+it ships in the plugin.
 """
 
 from __future__ import annotations
@@ -51,9 +50,9 @@ class MockEmbedder:
 
 
 class LocalEmbedder:
-    """Fully-local, offline embedder via sentence-transformers (STO-2804 local slice).
+    """Fully-local, offline embedder via sentence-transformers.
 
-    No API key, no network, runs on the Mac. Default ``all-MiniLM-L6-v2`` is small (~90MB,
+    No API key, no network, runs on your own machine. Default ``all-MiniLM-L6-v2`` is small (~90MB,
     384-dim) and fast. The model loads lazily on first use so importing this module stays cheap
     and keyless. Requires the sentence-transformers package (the ``local`` extra).
 

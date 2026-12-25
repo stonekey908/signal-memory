@@ -1,14 +1,14 @@
 """Half-life decay model (split model — housekeeping only).
 
 Produces a **filing/housekeeping weight** for a signal (how "live" it is for
-consolidation/archival — Wave 2), **NOT** a retrieval multiplier (the AI judge weighs
-recency at retrieval, STO-2724). Pins bypass decay; the weight is floored so a faded
+consolidation/archival), **NOT** a retrieval multiplier (recency is weighed separately
+at retrieval). Pins bypass decay; the weight is floored so a faded
 signal is never 0 — still searchable, never deleted.
 
 Two adjustable dials:
 
 * ``half_life`` (in days, or whatever age unit the caller uses) — how long until influence
-  halves. The Wave-3 tuning dial (STO-2734).
+  halves. A tuning dial.
 * the **curve** — a pluggable ``DecayCurve``: ``ExponentialDecay`` (with a steepness knob) or
   ``LinearDecay``.
 """

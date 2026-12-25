@@ -2,9 +2,10 @@
 
 Public entrypoints:
   - ``Memory`` — embed the local-first memory directly in a Python app/agent (no MCP host).
-  - the ``signal-dumb-mcp`` server — drive it from any MCP host on your own model.
+  - the memory server (``python -m signal_engine.dumb_mcp_server``) — drive it from any MCP host
+    on your own model.
 
-See ``docs/HOW_IT_WORKS.md`` and ``docs/SETUP_GUIDE.md``.
+See the README.
 """
 
 __version__ = "0.1.0"

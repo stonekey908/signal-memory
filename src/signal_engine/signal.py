@@ -1,10 +1,9 @@
 """The **Signal** — Signal Engine's atomic memory unit.
 
 A Signal deliberately carries **both** factual content (so fact-recall works) **and**
-behavioural meta (so the agent adapts). Per ``docs/DECISIONS.md`` there are two shapes,
-told apart by ``kind``:
+behavioural meta (so the agent adapts). There are two shapes, told apart by ``kind``:
 
-* ``fact``        — a sharp fact/preference; carries ``content`` (what LongMemEval quizzes).
+* ``fact``        — a sharp fact/preference; carries ``content``.
 * ``behavioural`` — the "how did this conversation feel" note; carries ``sentiment`` /
   ``friction`` / ``tool_choice`` / ``interaction``.
 
@@ -18,11 +17,11 @@ Field roles (what each field is *for*):
 | **Bookkeeping** | ``session_ref`` (+ ``session_offsets``), ``created_at``, ``importance_base``, ``pinned``, ``signal_id`` |
 
 Notes:
-* ``importance_base`` (set by the scribbler at write time) feeds the **salience filter**
-  (STO-2721) and **filing speed** (STO-2723) — NOT retrieval ranking (the AI judge owns that).
+* ``importance_base`` (set by the writer at save time) feeds the **salience filter**
+  and **filing speed** (which card folds first) — NOT retrieval ranking.
 * ``pinned`` signals are exempt from decay + archival.
 * This module is *data only*: the type, (de)serialisation, and validation. No extraction,
-  storage, or embeddings (later tickets).
+  storage, or embeddings.
 """
 
 from __future__ import annotations
@@ -61,12 +60,12 @@ class Signal:
     keywords: List[str] = field(default_factory=list)
 
     content: Optional[str] = None               # the fact itself (fact signals)
-    volatility: Optional[str] = None            # what this fact DEPENDS ON (STO-2846), so a recall can
+    volatility: Optional[str] = None            # what this fact DEPENDS ON, so a recall can
                                                 # flag "verify before acting". One of:
                                                 #   invariant — true by a structural reason; ages forever
                                                 #   decision  — a choice, holds until the decider changes it
                                                 #   external  — a third party gets a vote (GitHub, an API)
-                                                # None = unclassified (no marker; the benchmark path).
+                                                # None = unclassified (no marker).
     basis: Optional[str] = None                 # how the agent KNOWS it (field report, 2026-09-29: an
                                                 # agent "held my wrong belief that the CI emails had
                                                 # stopped" — its own conclusion, stored as fact). One of:
@@ -74,7 +73,7 @@ class Signal:
                                                 #              command, saw the output
                                                 #   told     — the user or a document said so
                                                 #   assumed  — inferred or concluded, not checked
-                                                # None = not recorded (older cards; the benchmark path).
+                                                # None = not recorded (older cards).
 
     sentiment: Optional[str] = None             # behavioural meta ...
     friction: Optional[str] = None
@@ -86,16 +85,16 @@ class Signal:
 
     created_at: str = ""                        # ISO time — auto-stamped on store (episodic time)
     last_used: str = ""                          # ISO time of the most recent retrieval (recency/staleness)
-    importance_base: float = 0.0                 # 0..1, set by the scribbler (salience + filing speed)
+    importance_base: float = 0.0                 # 0..1, set by the writer (salience + filing speed)
     pinned: bool = False                         # exempt from decay + archival
-    no_pin: bool = False                          # unpin() override (STO-2848): force OFF the pin set,
+    no_pin: bool = False                          # unpin() override: force OFF the pin set,
                                                  # even if importance would derive a pin — reversible
-    signal_id: Optional[str] = None              # assigned by the store (STO-2722)
-    archived: bool = False                       # folded into a summary (STO-2726/2727) — kept, never deleted
-    superseded_by: Optional[str] = None          # id of the fact that updated this one (STO-2800) — kept + annotated
+    signal_id: Optional[str] = None              # assigned by the store
+    archived: bool = False                       # folded into a summary — kept, never deleted
+    superseded_by: Optional[str] = None          # id of the fact that updated this one — kept + annotated
     source_ids: Optional[List[str]] = None        # for a SUMMARY: the signal ids it folded (hierarchical drill-down)
 
-    # Procedural validation gates (STO-2823). A remembered procedure ("deploy with `make deploy`")
+    # Procedural validation gates. A remembered procedure ("deploy with `make deploy`")
     # is capture-only until something validates it, so we keep the EVIDENCE (wins/fails) rather than a
     # lossy trust float — ``trust`` is derived from it. Persisted (unlike the in-memory usage counts):
     # a procedure that failed must stay demoted across restarts.
@@ -125,7 +124,7 @@ class Signal:
 
     @property
     def is_current(self) -> bool:
-        """True if this fact has not been updated by a newer version (STO-2800)."""
+        """True if this fact has not been updated by a newer version."""
         return self.superseded_by is None
 
     @property
@@ -138,12 +137,12 @@ class Signal:
 
     @property
     def has_outcome_evidence(self) -> bool:
-        """True once anyone has reported a reuse of this card as worked/failed (STO-2823)."""
+        """True once anyone has reported a reuse of this card as worked/failed."""
         return bool(self.wins or self.fails)
 
     @property
     def trust(self) -> float:
-        """Confidence this procedure still works, DERIVED from the evidence (STO-2823).
+        """Confidence this procedure still works, DERIVED from the evidence.
 
         Laplace-smoothed success rate: ``(wins + 1) / (wins + fails + 2)``. No evidence -> 0.5
         (neutral — we don't punish or reward an unvalidated card), and a single result moves it
@@ -230,8 +229,8 @@ def behavioural_signal(
 
 # --- shared renderers and the keyword fallback ------------------------------------------------------
 # These live here, on the leaf module, so the PRODUCT server (dumb_mcp_server -> dumb_memory ->
-# keyword_store) can use them without importing the benchmark engine, the vector store, or the
-# OpenAI client. The plugin ships only the product modules (scripts/export_plugin.py).
+# keyword_store) can use them without importing anything else. The plugin ships only the
+# product modules.
 
 def signal_text(s: Signal) -> str:
     """The text we embed / keyword-match for a signal (title + description + content + meta)."""
@@ -260,13 +259,12 @@ _META_FIELDS = (("sentiment", "sentiment"), ("friction", "friction"),
 def signal_to_context(s: Signal) -> str:
     """Render a Signal as a context snippet for the reader.
 
-    Prepends the session date when known: temporal-reasoning questions need it — the
-    Wave-0 oracle showed injecting session dates takes temporal from 0 -> 100%, and
-    without it the reader can't reason about "when" (STO-2789)."""
+    Prepends the session date when known: questions about time need it, and without it
+    the reader can't reason about "when"."""
     if s.is_fact:
         body = s.content or s.title
     else:
         meta = "; ".join(f"{label}: {getattr(s, attr)}" for label, attr in _META_FIELDS if getattr(s, attr))
         body = f"[behaviour] {s.title}: {meta}"
     dated = f"[{s.created_at}] {body}" if s.created_at else body
-    return f"[older] {dated}" if (s.is_fact and s.superseded_by) else dated   # STO-2800: annotate, don't drop
+    return f"[older] {dated}" if (s.is_fact and s.superseded_by) else dated   # annotate, don't drop

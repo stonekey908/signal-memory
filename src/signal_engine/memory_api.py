@@ -66,7 +66,7 @@ class Memory:
         """Store one memory. A ``fact`` keeps the durable statement (include dates); a
         ``behavioural`` note captures how-you-work meta (sentiment/friction/tool_choice/interaction).
         Pass ``supersedes=[old_id]`` when a value changed — the old card is kept ``[older]``, never
-        lost. ``volatility`` (``"invariant"``/``"decision"``/``"external"``, STO-2846) tags what the
+        lost. ``volatility`` (``"invariant"``/``"decision"``/``"external"``) tags what the
         fact depends on, so a later recall flags decision/external facts 'verify before acting'.
         Returns the store result (stored count, and any ``possible_supersedes``)."""
         sig = {"kind": kind, "title": title or content, "content": content,
@@ -114,7 +114,7 @@ class Memory:
 
     def relabel(self, ids, volatility: Optional[str] = None, basis: Optional[str] = None) -> dict:
         """Set ``volatility`` (invariant|decision|external) and/or ``basis`` (seen|told|assumed) on
-        cards already stored, without changing their text (STO-2912). Returns the counts."""
+        cards already stored, without changing their text. Returns the counts."""
         return self.engine.relabel(list(ids), volatility=volatility, basis=basis)
 
     def import_notes(self, path: str, sections=None, apply: bool = True) -> dict:
@@ -135,7 +135,7 @@ class Memory:
         return self.engine.stats()
 
     def knowledge_gaps(self, slots: Optional[dict] = None) -> dict:
-        """What memory does NOT know that it probably should (STO-2850). Reports which expected slots
+        """What memory does NOT know that it probably should. Reports which expected slots
         for this scope (audience/deliverable/deadline/success/constraints by default) are still empty,
         so you can ASK rather than miss scope. Pass ``slots={name:[terms]}`` to set a role schema."""
         return self.engine.knowledge_gaps(slots=slots)
@@ -150,7 +150,7 @@ class Memory:
 
     def procedure_outcome(self, ids, outcome: str) -> dict:
         """Report how a remembered procedure went when reused — ``outcome`` is ``"worked"`` or
-        ``"failed"`` (STO-2823). Wins raise the card's trust, failures lower it, and repeated
+        ``"failed"``. Wins raise the card's trust, failures lower it, and repeated
         consecutive failures retire it from recall (kept + still fetchable; a win reinstates it)."""
         return self.engine.procedure_outcome(ids, outcome)
 
@@ -170,7 +170,7 @@ class Memory:
         return self.engine.delete(list(ids))
 
     def unpin(self, ids) -> dict:
-        """Take cards off the pin set by id, WITHOUT deleting or superseding them (STO-2848) — the
+        """Take cards off the pin set by id, WITHOUT deleting or superseding them — the
         non-destructive fix for a wrongly-pinned card. The card stays current + retrievable and decays
         normally; re-store with ``pinned=True`` to pin it again. Returns ``{"unpinned": [ids]}``."""
         return self.engine.unpin(list(ids))

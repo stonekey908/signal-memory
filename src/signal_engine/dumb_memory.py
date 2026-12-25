@@ -65,7 +65,7 @@ _FOLD_KEEP_IMPORTANCE = 0.7   # a fold-batch card with its OWN importance this h
 _FOLD_KEEP_USES = 2           # this often, is flagged as standing reference, not silently archived
 _BAR_COMMON_SHARE = 0.25      # a word on the title/keywords of more than a quarter of the cards (a
                               # person's name, "decision") cannot carry a match on its own: field
-                              # report 2026-10-02, "matched on 'Nick' and 'MCP'" (Nick 30%)
+                              # report 2026-10-02: a first name sat on 30% of the titles and carried matches
 _FOLD_MIN_AGE_HOURS = 6       # please_summarise never folds a card younger than this. Field report
                               # 2026-10-02: the batch held a decision saved seconds earlier, and two
                               # cards written at 10:14 were archived at 11:49
@@ -75,7 +75,7 @@ _POLICY_STALE_DAYS = 7        # before_you_start asks whether the role is still 
 _SNIPPET = 240                # chars of content per card once a result set is big enough to skim;
                               # cheap recalls get called more often, and frequency is the whole game         # recall() is the LEAN one-call path: just enough summaries to drill back
 
-# The generic "what a project scope usually needs answered" slot schema (STO-2850). Each slot -> the
+# The generic "what a project scope usually needs answered" slot schema. Each slot -> the
 # trigger terms that count a card as FILLING it. An agent can replace this per scope for its role
 # (configure(knowledge_slots={...})). Kept simple on purpose: a slot is filled if a current fact card
 # mentions any trigger term (substring over title/content/keywords). It's a first cut at surfacing the
@@ -115,7 +115,7 @@ _MIN_ONE = {"hot_cap", "cards_per_summary", "narrow_k", "broad_k", "retire_after
 _UNIT = {"dedup_threshold", "lex_weight", "entity_weight", "recency_weight",
          "trust_weight", "behavioural_pin_boost", "usage_boost", "wiki_link_sim",
          "relevance_floor", "relevance_coverage", "wiki_surface_sim"}
-# pin_threshold is compared against a card's UNCAPPED importance (STO-2847), which can exceed 1.0 when
+# pin_threshold is compared against a card's UNCAPPED importance, which can exceed 1.0 when
 # boosts stack (base + behavioural + usage + policy + trust). So it is NOT a [0,1] unit dial — it may
 # go above 1.0 to be more selective (and split cards a bad policy pinned). Ceiling comfortably above
 # the max stacked importance (~2.2); a value that high just means "nothing derives a pin".
@@ -152,8 +152,8 @@ def _jaccard(a, b):
 
 
 def _now_iso() -> str:
-    """Wall-clock ISO timestamp for the PRODUCT path (episodic time + staleness). The frozen benchmark
-    path never calls this — its signals carry deterministic created_at from the harness."""
+    """Wall-clock ISO timestamp: stamps when a card was stored and last used (episodic time +
+    staleness), and when the role settings were set."""
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat()
 
@@ -182,7 +182,7 @@ def _age_days(ts: str, now=None) -> Optional[float]:
 # Patterns are chosen for PRECISION over recall: a vendor-prefixed key is unambiguous, so it is
 # matched anywhere; a generic "token = ..." only counts with an assignment AND a long opaque value,
 # so "the deploy token lives in 1Password" and "run tests with make test" are untouched. This
-# guard is a floor against the obvious accident, NOT a DLP system — see tests/test_secret_guard.py.
+# guard is a floor against the obvious accident, NOT a DLP system.
 _SECRET_PATTERNS = [
     # Vendor-prefixed keys are unambiguous, so they are matched anywhere and replaced whole.
     ("Anthropic key",     re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"), "[redacted: credential]"),
@@ -222,8 +222,52 @@ def _redact_secrets(text: str):
     return text, found
 
 
+def _redact_any(value, keys: bool = False):
+    """Redact credentials in a string, or in every string inside a list, tuple or dict. Numbers,
+    booleans and None pass through. Dict keys are field names and are left alone unless ``keys``
+    is set (a slot schema's keys are written by the agent). Returns (clean_value, [what was found]).
+
+    The save path used to NAME the fields it scanned. Field check, 2026-12-25: a test key in a
+    behaviour note's ``friction`` or ``sentiment`` went to disk as it was, because neither was on
+    the list, and the reply still said "redacted" for the one field that was. Walking every string
+    means a field added later cannot be forgotten."""
+    if isinstance(value, str):
+        return _redact_secrets(value)
+    if isinstance(value, (list, tuple)):
+        out, found = [], []
+        for v in value:
+            clean, f = _redact_any(v, keys)
+            out.append(clean)
+            found += f
+        return (tuple(out) if isinstance(value, tuple) else out), found
+    if isinstance(value, dict):
+        out, found = {}, []
+        for k, v in value.items():
+            if keys and isinstance(k, str):
+                k, f = _redact_secrets(k)
+                found += f
+            clean, f = _redact_any(v, keys)
+            out[k] = clean
+            found += f
+        return out, found
+    return value, []
+
+
+# What a write that is not a card save tells the agent when the guard fired (a summary, an agent
+# profile, a settings change). store_signals keeps its own wording, which names the card.
+_REDACTED_WARNING = (
+    "A credential was found in what you tried to store and has been REDACTED before saving — "
+    "memory is a plain file on disk and outlives this session. The rest was kept. Store the fact "
+    "and where the secret lives, never its value, and tell the user this happened.")
+
+
+def _guard_note(found) -> dict:
+    """The reply keys for a redaction: empty when nothing was found, so a clean write is unchanged."""
+    return {"redacted": sorted(set(found)), "warning": _REDACTED_WARNING} if found else {}
+
+
 def _verify_note(s: Signal) -> Optional[str]:
-    """A 'verify before acting' marker for a volatile fact (STO-2846). A decision or external fact can
+    """A 'verify before acting' marker for a volatile fact. A decision or external fact can
     be freshly written, pinned, and already WRONG (the decider changed their mind, the third party moved)
     — decay never catches that, because it's an age problem and this is a dependency problem. So on
     recall we flag it, with the date it was written, so the agent hedges instead of asserting. Invariant
@@ -237,7 +281,7 @@ def _verify_note(s: Signal) -> Optional[str]:
         notes.append(f"[verify before acting — {v}{when}: {why}. Confirm it's still true before "
                      f"you rely on it.]")
     elif v is None and _is_labelable(s):
-        # STO-2912: "everything should have a label". A fact with none is not known to be safe, so
+        # "everything should have a label". A fact with none is not known to be safe, so
         # it reads as unverified until someone says what it depends on (relabel).
         notes.append(f"[unlabelled{when}: no volatility set, so it is not known whether this can "
                      f"change — treat as unverified; relabel([id], volatility=...) to fix.]")
@@ -291,13 +335,13 @@ def _manifest(s: Signal) -> dict:
     """The sharp, cheap card the agent routes over — no full content, no embedding."""
     man = {"id": s.signal_id, "title": s.title, "keywords": list(s.keywords or []),
            "kind": s.kind, "older": bool(s.superseded_by)}
-    # Only carry validation evidence when it EXISTS (STO-2823) — an unvalidated card's manifest is
+    # Only carry validation evidence when it EXISTS — an unvalidated card's manifest is
     # byte-for-byte what it was before the feature, so routing/token cost is unchanged by default.
     if getattr(s, "has_outcome_evidence", False):
         man.update(trust=round(s.trust, 3), wins=s.wins, fails=s.fails)
         if getattr(s, "retired", False):
             man["retired"] = True
-    # Volatility marker (STO-2846) — only when the agent classified the fact, so an unclassified card's
+    # Volatility marker — only when the agent classified the fact, so an unclassified card's
     # manifest is unchanged. 'verify' flags a decision/external fact the agent should re-check on use.
     if getattr(s, "volatility", None):
         man["volatility"] = s.volatility
@@ -351,7 +395,7 @@ def _tokens(text):
 
 # --- the relevance BAR's own vocabulary ----------------------------------------------------------
 # Used ONLY by DumbMemory._relevance (the pass/fail bar). Ranking, dedup and the wiki-loop keep
-# using _tokens/_STOP untouched, so none of them move. Measured on Nick's real chat lines: "Yes off
+# using _tokens/_STOP untouched, so none of them move. Measured on real chat lines: "Yes off
 # you go" cleared the bar on 'yes'/'off', and "agree on all of the above please go ahead on 1,2,3
 # and 4" matched five cards on 'all'/'agree' plus the single digits. Grammar and conversation words
 # only — nothing here can be a card's subject.
@@ -407,7 +451,7 @@ def _is_standing_query(query: str) -> bool:
 def _orphan_entities(text) -> set:
     """Identifiers the word tokeniser cannot carry at all — 'CI', 'v1.2' — so a query made of one
     still has something to match on. An entity with any part that survives ``_tokens`` ('gpt-4',
-    'STO-2911', 'CLAUDE.md') is already carried by its words and is not counted twice. A bare
+    'PROJ-2911', 'CLAUDE.md') is already carried by its words and is not counted twice. A bare
     number is never an orphan: two or more digits are a word already, and one digit is noise."""
     import re
     out = set()
@@ -420,8 +464,7 @@ def _orphan_entities(text) -> set:
 
 
 # Coverage questions (summarise / order events / reason across sessions) need MANY cards; precise
-# questions get distracted by them. Depth is inferred from the QUESTION WORDING — the same adaptive
-# depth the main engine uses (harness.beam.wants_breadth).
+# questions get distracted by them. Depth is inferred from the QUESTION WORDING.
 _BREADTH_HINTS = (
     "summar", "what order", "order in which", "order did", "chronolog", "sequence", "timeline",
     "first to last", "evolve", "over the course", "over time", "across", "overall", "all the",
@@ -566,6 +609,7 @@ class DumbMemory:
         # deadline, api) make everything look similar. IDF downweights the common words automatically.
         self.lex_weight = lex_weight
         self._idf = None       # token -> idf (lazy, over the whole store)
+        self._idf_stamp = None  # the store this table was built from (see _ensure_idf)
         self._tok_cache = {}   # signal_id -> token set
         self._bar_cache = {}   # signal_id -> what the relevance bar reads off a card (see _bar_card)
         self._policy_set_at = None   # when importance_policy was last set by configure (persisted)
@@ -590,7 +634,7 @@ class DumbMemory:
         self.usage_boost = usage_boost
         self.usage_boost_cap = usage_boost_cap
         self._access = {}      # signal_id -> times retrieved (drives the usage boost)
-        # PROCEDURAL VALIDATION GATES (STO-2823): a card that's been reported worked/failed on reuse
+        # PROCEDURAL VALIDATION GATES: a card that's been reported worked/failed on reuse
         # is re-weighted by its derived trust, and one that fails `retire_after_failures` times IN A
         # ROW leaves the hot path (kept + drillable — never deleted, same rule as decay/archive).
         self.trust_weight = trust_weight
@@ -610,13 +654,13 @@ class DumbMemory:
         self.relevance_coverage = relevance_coverage
         # HALF-LIFE DECAY (wires the formerly-dead decay.py): a card's base importance FADES with age
         # (exponential, half at `decay_half_life` age-units). Decay picks WHICH card folds (lowest
-        # time-decayed importance), capacity picks WHEN. Age = position from newest in the benchmark
-        # (no wall-clock); wall-clock days in production. Behavioural/usage boosts + explicit pins do
+        # time-decayed importance), capacity picks WHEN. Age = position from newest: the
+        # number of newer cards, not wall-clock time. Behavioural/usage boosts + explicit pins do
         # NOT fade — so old-but-used or old-but-pinned staples survive; old-unused-unimportant sinks.
         from signal_engine.decay import DecayModel
         self.decay_half_life = decay_half_life              # configurable dial (kept in sync with _decay)
         self._decay = DecayModel(half_life=decay_half_life)
-        # ENTITY-CANONICAL "WIKI-LOOP" (OKF-style; default OFF -> the frozen path is unchanged). When ON
+        # ENTITY-CANONICAL "WIKI-LOOP" (OKF-style; OFF by default here, the memory server turns it on). When ON
         # and an embedder is present, store_signals matches each NEW fact to existing cards by MEANING
         # (local-embedding cosine + a shared salient token), so a *changed value* for the same fact
         # ("Fly.io" -> "Railway") — which lexical dedup misses and a cold agent won't flag — is caught.
@@ -634,13 +678,13 @@ class DumbMemory:
         # stays cosine-only strict (wiki_link_sim) so a wrong auto-link is still very unlikely.
         self.wiki_surface_floor = wiki_surface_floor
         self.wiki_surface_overlap = wiki_surface_overlap
-        # IMPORTANCE POLICY (agent-set, the STO-2813 control): what THIS agent's role weights up —
+        # IMPORTANCE POLICY (agent-set): what THIS agent's role weights up —
         # {"boost_kinds":[...], "boost_keywords":[...], "boost":0..1, "persona":"..."}. Applied in
         # effective_importance, so a role change re-weights every card live (no re-score pass needed).
         # Set at runtime via configure(); persisted to a sidecar so a restart / a peer sharing the
         # scope inherits it. This is how an agent OWNS its memory policy, not just its cards.
         self.importance_policy = dict(importance_policy or {})
-        # Expected knowledge slots for THIS scope (STO-2850): the question-shaped things a project
+        # Expected knowledge slots for THIS scope: the question-shaped things a project
         # usually needs answered (audience / deliverable / deadline / …). None -> the generic defaults;
         # an agent can set a role-specific schema via configure(knowledge_slots=...). knowledge_gaps()
         # reports which slots are still EMPTY — attacking the unknown-unknowns retrieval never can.
@@ -690,8 +734,8 @@ class DumbMemory:
                            description=d.get("description") or "", keywords=d.get("keywords") or [],
                            importance_base=float(d.get("importance", 0.5)),
                            pinned=bool(d.get("pinned", False)),
-                           volatility=d.get("volatility"),       # invariant|decision|external (STO-2846)
-                           basis=d.get("basis"))                 # seen|told|assumed (STO-2912)
+                           volatility=d.get("volatility"),       # invariant|decision|external
+                           basis=d.get("basis"))                 # seen|told|assumed
 
     def _dedup(self, signals):
         # Each existing/candidate fact -> (word set, distinctive-identifier set, keyword set). A drop
@@ -719,8 +763,8 @@ class DumbMemory:
     def _hot(self):
         # Facts AND behavioural cards are hot/retrievable; only summaries + archived are excluded.
         # (Was `s.is_fact` — which silently dropped behavioural signals from candidates()/recall_context,
-        # making preferences/corrections write-only. STO-2815, caught live via the Gemini/agy round-trip.)
-        # `retired` (STO-2823) leaves the hot path on the same terms as `archived`: kept + drillable,
+        # making preferences/corrections write-only. Caught live in a round-trip through another agent host.)
+        # `retired` leaves the hot path on the same terms as `archived`: kept + drillable,
         # just not offered as current guidance — a procedure that keeps failing shouldn't be replayed.
         return [s for s in self.store.all_signals()
                 if not s.archived and not s.retired
@@ -787,7 +831,7 @@ class DumbMemory:
                 "Call recall(...) before your next answer that turns on what the user wants, "
                 "prefers, or already decided.")
         result.update(self._pin_saturation_note())
-        # STO-2912: every fact carries both labels. A save without them is stored (refusing would
+        # Every fact carries both labels. A save without them is stored (refusing would
         # lose the note) and named here, where the agent is already reading, with the one call
         # that fixes it. Until then recall shows the card as unverified.
         unlabelled = [{"id": s.signal_id, "title": s.title, "missing": _missing_labels(s)}
@@ -930,7 +974,7 @@ class DumbMemory:
                 "more": max(0, len(pinned) - _ORIENT_RULES_MAX)}
 
     def relabel(self, ids, volatility: Optional[str] = None, basis: Optional[str] = None) -> dict:
-        """Set the labels on cards that are already stored, without touching their content (STO-2912).
+        """Set the labels on cards that are already stored, without touching their content.
         ``volatility``: invariant | decision | external — what the fact depends on. ``basis``: seen |
         told | assumed — how the agent knows it. Either may be omitted to leave it as it is. Works on
         any fact card by id, current or [older] or archived; behavioural notes, summaries and context
@@ -970,39 +1014,44 @@ class DumbMemory:
     def _scrub(self, signals):
         """Strip credentials from incoming signals. Returns (clean_signals, report).
 
-        Scans every free-text field an agent can fill. Redacts rather than refusing, so the useful
-        fact around the secret survives — a refused card loses "deploy with railway up" along with
-        the token. The report names what was found per card so the agent can tell the user."""
+        Scans EVERY string a signal carries, whatever its field is called (``_redact_any``), and
+        the text of a Signal object handed over by the Python API. Redacts rather than refusing,
+        so the useful fact around the secret survives — a refused card loses "deploy with railway
+        up" along with the token. The report names what was found per card so the agent can tell
+        the user."""
         out, report = [], []
         for d in signals:
-            if not isinstance(d, dict):
+            if isinstance(d, Signal):
+                hits = self._scrub_signal(d)
+                title = d.title
+            elif isinstance(d, dict):
+                d, hits = _redact_any(d)
+                title = d.get("title", "")
+            else:
                 out.append(d)
                 continue
-            d = dict(d)
-            hits = []
-            for field in ("content", "title", "description", "interaction", "tool_choice"):
-                val = d.get(field)
-                if isinstance(val, str):
-                    clean, found = _redact_secrets(val)
-                    if found:
-                        d[field] = clean
-                        hits += found
-            kws = d.get("keywords")
-            if isinstance(kws, list):
-                cleaned = []
-                for k in kws:
-                    if isinstance(k, str):
-                        ck, f = _redact_secrets(k)
-                        hits += f
-                        cleaned.append(ck)
-                    else:
-                        cleaned.append(k)
-                d["keywords"] = cleaned
             if hits:
-                report.append({"title": str(d.get("title", ""))[:60],
-                               "found": sorted(set(hits))})
+                report.append({"title": str(title or "")[:60], "found": sorted(set(hits))})
             out.append(d)
         return out, report
+
+    _LINK_FIELDS = ("kind", "signal_id", "superseded_by", "source_ids")   # structure, never text
+
+    @classmethod
+    def _scrub_signal(cls, s: Signal) -> list:
+        """The same guard for a card that arrives as an object (the Python API): every text field
+        and keyword. Cleaned IN PLACE, because the object handed over is the one the store keeps
+        and stamps with its id. Returns what was found."""
+        import dataclasses
+        hits = []
+        for f in dataclasses.fields(s):
+            if f.name in cls._LINK_FIELDS:
+                continue
+            clean, found = _redact_any(getattr(s, f.name))
+            if found:
+                setattr(s, f.name, clean)
+                hits += found
+        return hits
 
     def _confirm_on_existing(self, kept, supersedes):
         """A new card that carries ``supersedes`` and is word-for-word a card ALREADY current in
@@ -1157,7 +1206,16 @@ class DumbMemory:
                       summary_id: Optional[str] = None) -> dict:
         """Fold a batch into a summary index card (originals archived, kept, drillable). Pass
         ``summary_id`` to REFRESH an existing (stale) summary in place — after a fact inside it was
-        corrected — re-generating its text from the current cards instead of leaving it stale."""
+        corrected — re-generating its text from the current cards instead of leaving it stale.
+        The credential guard applies here as it does to a card: a summary is written by the agent
+        and lands in the same file."""
+        found = []
+        if isinstance(text, str):
+            text, found = _redact_secrets(text)
+        if keywords:
+            keywords, f = _redact_any(list(keywords))
+            found += f
+        guard = _guard_note(found)
         by_id = {s.signal_id: s for s in self.store.all_signals()}
         batch = [by_id[i] for i in source_ids if i in by_id]
         manifest = "; ".join((s.title or "")[:50] for s in batch)
@@ -1178,16 +1236,17 @@ class DumbMemory:
             self._emb_cache.pop(existing.signal_id, None)     # re-embed the refreshed text
             self._tok_cache.pop(existing.signal_id, None)
             self._bar_cache.pop(existing.signal_id, None)
+            self._ent_cache.pop(existing.signal_id, None)
             self._idf = None
             self._persist(batch + [existing])
             return {"summary_id": existing.signal_id, "refreshed": True, "archived": len(batch),
-                    **self._after_folding()}
+                    **self._after_folding(), **guard}
         summ = fact_signal(title=_SUMMARY_TITLE, content=text, description=manifest,
                            keywords=kw, importance_base=0.6)
         summ.source_ids = list(source_ids)
         self._persist(batch)
         self.store.add([summ])
-        return {"summary_id": summ.signal_id, "archived": len(batch), **self._after_folding()}
+        return {"summary_id": summ.signal_id, "archived": len(batch), **self._after_folding(), **guard}
 
     def _after_folding(self) -> dict:
         """What a summary changed, in the numbers stats() reports. Field report 2026-10-02: "it said
@@ -1234,10 +1293,23 @@ class DumbMemory:
 
     def _ensure_idf(self):
         """IDF over the whole store (lazy, cached): rare tokens (entities like 'translation',
-        'fine-tuning') weigh more than common ones ('sprint', 'api', 'deadline')."""
-        if self._idf is None:
+        'fine-tuning') weigh more than common ones ('sprint', 'api', 'deadline').
+
+        The table is only as good as the store it was built from, so it is checked before it is
+        trusted. Field check, 2026-12-25: built at a session's first search and reused for the
+        life of the process, it gave no weight to words that arrived later. On keyword search,
+        with more than ``narrow_k`` cards, a card saved mid-session on a new subject then scored
+        0 like every other card, the shortlist fell back to the OLDEST cards, and recall said
+        nothing was stored about something saved minutes earlier (12 tries of 12). Meaning search
+        hid it, because the cosine term still ranked the card.
+
+        The check is the card count and the newest card's id: a save, a delete, another writer's
+        cards merged in, or a reload from disk moves one of them. A change to a stored card's
+        TEXT (a refreshed summary) clears the table where it happens."""
+        cards = self.store.all_signals()
+        stamp = (len(cards), cards[-1].signal_id if cards else None)
+        if self._idf is None or stamp != self._idf_stamp:
             import math
-            cards = self.store.all_signals()
             n = max(len(cards), 1)
             df = {}
             for s in cards:
@@ -1246,6 +1318,7 @@ class DumbMemory:
                 for t in toks:
                     df[t] = df.get(t, 0) + 1
             self._idf = {t: math.log(1 + n / (1 + c)) for t, c in df.items()}
+            self._idf_stamp = stamp
         return self._idf
 
     def _seq_index(self, s: Signal) -> int:
@@ -1386,7 +1459,7 @@ class DumbMemory:
             distinctive = {u for u in units if df.get(u, 0) / len(hot) <= _BAR_UBIQUITY_SHARE}
             units = distinctive or units           # a query of ONLY common words keeps them all
             # Words on more than a quarter of the titles still COUNT, but two of them are not
-            # enough on their own: "Nick" + "decision" sit on dozens of cards together.
+            # enough on their own: a first name + "decision" sit on dozens of cards together.
             common = {u for u in units if df.get(u, 0) / len(hot) > _BAR_COMMON_SHARE}
         q_ent = _entities(query) if self.entity_weight else set()
         support = self.relevance_floor * _BAR_SUPPORT_SHARE
@@ -1406,7 +1479,7 @@ class DumbMemory:
             backed = qv is not None and s.signal_id in self._emb_cache
             cos = _cosine(qv, self._emb_cache[s.signal_id]) if backed else 0.0
             # Two title/keyword words decide it on their own only if both are distinctive, or if
-            # together they are half the query. "Nick" + "memory" out of a seven-word question is a
+            # together they are half the query. A name + "memory" out of a seven-word question is a
             # hint, and a hint has to be backed by meaning (below).
             strong = (len(on_topic - common) >= 2
                       or (about >= 2 and (about * 2 >= len(units) or len(units) == len(common)))
@@ -1509,8 +1582,8 @@ class DumbMemory:
 
     def _card_text(self, s: Signal) -> str:
         """The readable content of one card. A volatile (decision/external) fact is prefixed with a
-        'verify before acting' note (STO-2846) so the agent hedges instead of asserting;
-        signal_to_context itself is untouched (shared with the frozen benchmark path, whose signals
+        'verify before acting' note so the agent hedges instead of asserting;
+        signal_to_context itself is untouched (it is shared with other callers, whose signals
         carry no volatility -> no marker there). Shared by get() and recall() so the one-call and
         two-call read paths never drift apart."""
         from signal_engine.signal import signal_to_context
@@ -1838,8 +1911,8 @@ class DumbMemory:
         """Browse what's stored (the inspect / 'get_memories' path). Filters: ``kind``
         ('fact'|'behavioural'), ``pinned`` (True/False), ``include_archived`` (folded-away cards),
         ``include_older`` (superseded [older] versions), ``include_retired`` (procedures retired for
-        repeated failure, STO-2823), ``contains`` (substring over title/content/keywords),
-        ``unlabelled`` (only fact cards missing a volatility or basis label, STO-2912). Returns
+        repeated failure), ``contains`` (substring over title/content/keywords),
+        ``unlabelled`` (only fact cards missing a volatility or basis label). Returns
         card manifests (+ pinned/archived flags) and match counts. Read-only."""
         needle = (contains or "").lower().strip()
         out = []
@@ -1873,7 +1946,7 @@ class DumbMemory:
         return {"cards": out, "count": len(out), "matched": matched,
                 "summaries": len(self._summaries())}
 
-    # -- procedural validation gates (STO-2823) ---------------------------------------------------
+    # -- procedural validation gates ---------------------------------------------------
 
     _OUTCOMES = ("worked", "failed")
 
@@ -1918,7 +1991,7 @@ class DumbMemory:
         return out
 
     def unpin(self, ids) -> dict:
-        """Take cards OFF the pin set WITHOUT deleting or superseding them (STO-2848). The only route
+        """Take cards OFF the pin set WITHOUT deleting or superseding them. The only route
         before this was to supersede a wrongly-pinned card with a near-duplicate — which corrupts the
         supersede chain (that chain is meant to read 'what we used to believe and why it changed', not
         'nothing changed except a flag'). unpin() clears the explicit pin flag AND sets ``no_pin`` so
@@ -2011,7 +2084,7 @@ class DumbMemory:
             self._idf = None                               # store changed -> recompute IDF lazily
         return {"deleted": removed}
 
-    # -- swarm interop: a live per-agent context card peers can read (STO-2742) --------------
+    # -- swarm interop: a live per-agent context card peers can read --------------
 
     @staticmethod
     def _context_agent(s: Signal) -> str:
@@ -2031,9 +2104,14 @@ class DumbMemory:
         + kept out of normal recall (its own channel). See id_card() for the composed handshake view."""
         import json
         agent = (agent or "agent").strip()
+        # A profile is free text written by the agent into the same file as the cards, so it
+        # passes the same credential guard.
+        clean, found = _redact_any({"agent": agent, "identity": identity, "focus": focus,
+                                    "priorities": priorities, "goals": goals,
+                                    "capabilities": capabilities})
+        agent = clean.pop("agent")
         prior = next((c for c in self.context_cards(agent=agent)["cards"]), {})
-        updates = {"identity": identity, "focus": focus, "priorities": priorities,
-                   "goals": goals, "capabilities": capabilities}
+        updates = clean
         card = {"agent": agent, **{k: prior.get(k) for k in updates},
                 **{k: v for k, v in updates.items() if v is not None}}   # merge: keep unset fields
         stale = [s.signal_id for s in self.store.all_signals()
@@ -2043,7 +2121,7 @@ class DumbMemory:
         sig = fact_signal(title=_CONTEXT_TITLE, content=json.dumps(card),
                           keywords=["context", agent.lower()], importance_base=0.9, pinned=True)
         self.store.add([sig])
-        return {"agent": agent, "id": sig.signal_id}
+        return {"agent": agent, "id": sig.signal_id, **_guard_note(found)}
 
     def _experience(self) -> dict:
         """The memory's EARNED track record — derived, never stored, so it can't be inflated. Health
@@ -2171,7 +2249,7 @@ class DumbMemory:
             imp += self.behavioural_pin_boost
         imp += min(self.usage_boost_cap, self.usage_boost * self._access.get(s.signal_id, 0))
         imp += self._policy_boost(s)                        # what THIS agent's role weights up
-        # Validated procedures rank up, failed ones rank down (STO-2823). Only cards with REPORTED
+        # Validated procedures rank up, failed ones rank down. Only cards with REPORTED
         # evidence move — an unvalidated card ranks exactly as it did before this feature existed,
         # so the gate can never silently re-rank a store nobody has given outcomes for.
         if getattr(s, "has_outcome_evidence", False):
@@ -2204,7 +2282,7 @@ class DumbMemory:
         keep retrieving this") make a card RANK higher and SURVIVE decay longer — that is what they
         are for — but they do not make it immortal. Field report, one session: persona boost + the
         0.85 threshold pinned 16 of 17 cards; "if that pattern holds the lifecycle is switched off
-        without anyone deciding it." Uncapped, so a pin_threshold above 1.0 still bites (STO-2847)."""
+        without anyone deciding it." Uncapped, so a pin_threshold above 1.0 still bites."""
         imp = float(getattr(s, "importance_base", 0.0) or 0.0)
         if getattr(s, "is_behavioural", False):
             imp += self.behavioural_pin_boost
@@ -2237,9 +2315,9 @@ class DumbMemory:
         threshold. Pinned cards are
         exempt from decay/archival — they stay first-class index cards (updatable via versioning). A
         superseded [older] version is never pinned — so correcting a pinned staple lets the OLD value
-        decay while the NEW one inherits protection. ``no_pin`` (set by unpin(), STO-2848) forces a
+        decay while the NEW one inherits protection. ``no_pin`` (set by unpin()) forces a
         card OFF the pin set even if its importance would otherwise derive a pin — the escape hatch for
-        a card the policy keeps re-pinning. The derived check is UNCAPPED (STO-2847) so re-tuning the
+        a card the policy keeps re-pinning. The derived check is UNCAPPED so re-tuning the
         threshold/policy stays effective."""
         if not getattr(s, "is_current", True) or getattr(s, "no_pin", False):
             return False
@@ -2552,7 +2630,7 @@ class DumbMemory:
                          "a restart — no agent can move them.")}
 
     def knowledge_gaps(self, slots: Optional[dict] = None) -> dict:
-        """What does memory NOT know that it probably SHOULD? (STO-2850.)
+        """What does memory NOT know that it probably SHOULD?
 
         The most valuable thing memory can surface is often not a better ranking of what it HAS, but a
         gap in what it has at all — "you have no card about how this demo gets delivered". Retrieval can
@@ -2564,8 +2642,10 @@ class DumbMemory:
         terms (substring over title/content/keywords) — a deliberately simple first cut, not a semantic
         classifier. Returns which slots are filled (with evidence card ids) and which are still EMPTY,
         so the agent can go and ASK. Read-only unless ``slots`` is given."""
+        guard = {}
         if slots is not None:
-            self.configure({"knowledge_slots": slots})       # set + persist the schema
+            res = self.configure({"knowledge_slots": slots})  # set + persist the schema
+            guard = {k: res[k] for k in ("redacted", "warning") if k in res}
         schema = self.knowledge_slots or _DEFAULT_KNOWLEDGE_SLOTS
         facts = [s for s in self._hot()
                  if s.is_fact and s.is_current and s.title not in (_SUMMARY_TITLE, _CONTEXT_TITLE)]
@@ -2583,7 +2663,7 @@ class DumbMemory:
                 "instruction": ("For each 'missing' slot, ASK the user (or go find it) — memory can't "
                                 "rank a fact it was never given. Set a role-specific schema by passing "
                                 "slots={name:[terms]}." if missing else
-                                "Every expected slot has at least one card.")}
+                                "Every expected slot has at least one card."), **guard}
 
     # -- agent-owned policy: set decay / pins / importance / retrieval at runtime -------------
 
@@ -2664,7 +2744,7 @@ class DumbMemory:
             if persist:                                     # a real configure, not a reload
                 self._policy_set_at = _now_iso()
         if isinstance(settings.get("knowledge_slots"), dict) and take("knowledge_slots"):
-            # {slot_name: [trigger terms]} — normalise to lists of lower-cased strings (STO-2850)
+            # {slot_name: [trigger terms]} — normalise to lists of lower-cased strings
             self.knowledge_slots = {str(k): [str(t).lower() for t in (v or [])]
                                     for k, v in settings["knowledge_slots"].items()}
             applied["knowledge_slots"] = self.knowledge_slots
@@ -2687,11 +2767,17 @@ class DumbMemory:
         can NEVER change. Returns applied settings, any refused (locked), the current locked set, and
         ``clamped`` — any dial whose out-of-range value was pulled into a sane range (requested vs
         applied), so the caller never silently believes a value it didn't get."""
-        res = self._apply_config(settings or {}, persist=True)
+        settings = dict(settings or {})
+        found = []                                          # the settings file is on disk too
+        for key in ("importance_policy", "knowledge_slots"):
+            if isinstance(settings.get(key), dict):
+                settings[key], f = _redact_any(settings[key], keys=True)
+                found += f
+        res = self._apply_config(settings, persist=True)
         return {"configured": res["applied"], "rejected_locked": res["rejected_locked"],
                 "user_overridden": res["user_overridden"], "clamped": res["clamped"],
                 "locked": sorted(self._locked | self._hard_locked), "autonomy": self.autonomy,
-                "path": getattr(self.store, "path", None)}
+                "path": getattr(self.store, "path", None), **_guard_note(found)}
 
     def _persist_config(self) -> None:
         import json
@@ -2703,7 +2789,7 @@ class DumbMemory:
         cfg["wiki_link"] = self.wiki_link
         cfg["importance_policy"] = self.importance_policy
         if self.knowledge_slots is not None:
-            cfg["knowledge_slots"] = self.knowledge_slots    # STO-2850 (omit when default -> unset)
+            cfg["knowledge_slots"] = self.knowledge_slots    # omit when default -> unset
         cfg["autonomy"] = self.autonomy
         cfg["_locked"] = sorted(self._locked)               # locks + mode travel with the scope
         if getattr(self, "_policy_set_at", None):

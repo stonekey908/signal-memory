@@ -1,12 +1,12 @@
-"""Non-vector store — signals on disk as JSON, keyword index, **NO embeddings**.
+"""Plain-file store — signals on disk as JSON, keyword index, **NO embeddings**.
 
-The vector store (``ChromaStore``) is the benchmark-proven path and is untouched. This is the
-alternative for the **LLM-as-retriever** product: retrieval is done by an LLM reading candidate
-manifests, so no embedding model is needed — a *single* LLM (e.g. Claude) does extraction AND
-retrieval, a direct plug with no second model to configure.
+Built for the **LLM-as-retriever** design: retrieval is done by an LLM reading candidate
+manifests, so the store needs no embedding model — a *single* LLM (e.g. Claude) does extraction
+AND retrieval, a direct plug with no second model to configure. Meaning search, when it is on,
+sits above this store and keeps its vectors in memory only.
 
 Persists to a plain JSON file (signals are ``to_dict``/``from_dict`` serialisable). One corrupt
-row is skipped, not fatal (same durability rule as the vector store).
+row is skipped, not fatal.
 """
 
 from __future__ import annotations

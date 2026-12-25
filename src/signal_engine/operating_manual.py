@@ -16,7 +16,7 @@ Anything moved out of ``_PROTOCOL`` MUST stay reachable at runtime through ``gui
 RESULT, so never truncated) and through the tool descriptions (delivered in full, and refreshed on
 reconnect, unlike instructions which are snapshotted at session start).
 
-``tests/test_manual_budget.py`` enforces the budget and asserts each element survives a simulated
+The test suite enforces the budget and asserts each element survives a simulated
 truncating host, so this cannot silently regress again.
 """
 
@@ -142,8 +142,9 @@ WHEN THE USER SAYS SOMETHING WORTH REMEMBERING:
   credentials. Memory is a plain JSON file on disk, it is shared across a scope, and cards outlive
   the session that made them. Store the FACT and the LOCATION instead ("the deploy token lives in
   1Password, exposed as RAILWAY_TOKEN in .env"), never the value. If the user pastes a credential,
-  remember that they use one - not what it is. The server ENFORCES this: an obvious credential is
-  redacted before the card is written and the reply carries 'redacted' + a warning. If you see that,
+  remember that they use one - not what it is. The server ENFORCES this on everything you write (a
+  card, a summary, your profile, a setting): an obvious credential is redacted before it reaches
+  the file and the reply carries 'redacted' + a warning. If you see that,
   tell the user what was stripped - do not retry with the value. And if YOU decide not to store
   something because it is a credential, say so out loud: silently not storing looks exactly like
   storing, and the user will believe you remembered it.
@@ -160,7 +161,7 @@ WHEN THE USER SAYS SOMETHING WORTH REMEMBERING:
 - SET volatility — what the fact DEPENDS ON — so a later recall knows whether to trust it or re-check
   it first. "invariant" = true because of a structural reason ("the CH prefix is required because the
   namespace collides") → ages forever. "decision" = a choice that holds until the user/you change it
-  ("Nick wants the personal commit email"). "external" = a third party gets a vote (GitHub, Linear, an
+  ("the user wants the personal commit email"). "external" = a third party gets a vote (GitHub, Linear, an
   API, a price). A decision/external fact can be freshly written, pinned, and already wrong, so on
   recall it comes back flagged "verify before acting" — omit volatility only when you truly can't tell.
 - SET basis — HOW YOU KNOW it: "seen" = you observed it (read the file, ran the command, saw the

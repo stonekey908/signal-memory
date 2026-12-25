@@ -40,7 +40,7 @@ TOOLS = [
                      "limit": {"type": "integer"}}, "required": ["doing"]}},
     {"name": "store_signals",
      # Hosts cut a tool description at 2,048 chars (Claude Code logs "description truncated from 2662
-     # to 2048"); this one lost its last two rules for a while. tests/test_manual_budget.py now
+     # to 2048"); this one lost its last two rules for a while. The test suite now
      # fails any description over DESCRIPTION_LIMIT.
      "description": "Store what is worth remembering. signals = array of {kind:'fact'|'behavioural', title, "
                     "content, keywords[], importance 0..1, pinned?, volatility, basis, supersedes?}. EVERY "

@@ -1,13 +1,13 @@
 """Salience filter (write-time throwaway rejection).
 
-The keep-vs-throwaway gate between extraction (STO-2720) and storage: drops
+The keep-vs-throwaway gate between extraction and storage: drops
 non-durable signals so chit-chat and content-free notes never get persisted —
 which keeps tokens/query down and lifts retrieval precision.
 
-Mechanism (``docs/DECISIONS.md``): a threshold on the scribbler-assigned
+Mechanism: a threshold on the writer-assigned
 ``importance_base``. **Err toward keep** (low default threshold); **pins are never
 dropped**; **every drop is logged** with a reason (over-filtering is never silent).
-The threshold is the single tunable "aggressiveness" dial (tuned in Wave 3, STO-2734).
+The threshold is the single tunable "aggressiveness" dial.
 """
 
 from __future__ import annotations
