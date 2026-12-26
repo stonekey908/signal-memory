@@ -17,11 +17,12 @@ import time
 import sys
 from typing import Optional
 
+from signal_engine import __version__
 from signal_engine.dumb_memory import DumbMemory, OPERATING_MANUAL
 from signal_engine.operating_manual import _PROTOCOL  # noqa: F401
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "signal-memory", "version": "0.1.0"}
+SERVER_INFO = {"name": "signal-memory", "version": __version__}
 
 TOOLS = [
     {"name": "before_you_start",
@@ -62,7 +63,9 @@ TOOLS = [
                     "store_summary); 'related' (titles already stored on this subject; if yours replaces "
                     "one, store it again with supersedes:[id], which links them without a copy); "
                     "'imbalance' (saving without reading; names unread cards); 'pins_saturating' (unpin "
-                    "non-staples); 'unlabelled'.",
+                    "non-staples); 'unlabelled'; 'not_stored' (scored too low to keep); 'pinned_existing' or 'already_stored' (it was already in "
+                    "memory: now pinned if you sent pinned:true, else unchanged); 'pin_kept' (the card "
+                    "that replaces a pinned card stays pinned).",
      "inputSchema": {"type": "object", "properties": {"signals": {"type": "array"}},
                      "required": ["signals"]}},
     {"name": "recall",
@@ -197,32 +200,34 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"ids": {"type": "array"}},
                      "required": ["ids"]}},
     {"name": "configure",
-     "description": "Set memory POLICY at runtime — call it on connect to make memory fit YOUR role, so you own "
-                    "memory, not just its cards. importance_policy {persona, boost_kinds, boost_keywords, boost} = "
-                    "what your role weights up (ranked + kept first; it never pins — pins are explicit or your own "
-                    "importance >= pin_threshold) — settable in EVERY mode, guided included. "
-                    "LIFECYCLE DIALS (the only things guided locks): decay_half_life (how fast old unused memory "
-                    "fades), hot_cap, cards_per_summary, pin_threshold, behavioural_pin_boost, usage_boost, "
-                    "dedup_threshold (raise it for coding facts where filenames/versions look alike but differ), "
-                    "lex_weight, entity_weight, recency_weight, narrow_k, broad_k, wiki_link, wiki_surface_sim (how similar by meaning a stored card must be to be offered as a 'likely replaces' supersede; raise it if suggestions are noise). autonomy='guided' "
-                    "(default, predictable) | 'auto' (self-manage, retune freely). user_requested=true means the "
-                    "HUMAN explicitly asked for THIS change: it applies even a guided-locked dial and lifts a soft "
-                    "lock, without switching mode — set it ONLY on a direct user instruction, never for your own "
-                    "tuning. lock=[keys] (or true) freezes dials, unlock=[keys] lifts a soft lock; keys in the "
-                    "SIGNAL_MEMORY_LOCK env are hard-locked and no agent can ever move them. Persisted per scope (a "
-                    "swarm shares it), recomputed live. Returns applied, rejected_locked, user_overridden, clamped, "
-                    "locked, autonomy.",
+     "description": "Set memory POLICY at runtime — call it on connect to make memory fit YOUR role, so you own memory, not "
+                     "just its cards. importance_policy {persona, boost_kinds, boost_keywords, boost} = what your role weights "
+                     "up (ranked + kept first; it never pins — pins are explicit or your own importance >= pin_threshold) — "
+                     "settable in EVERY mode, guided included. LIFECYCLE DIALS (the only things guided locks): decay_half_life "
+                     "(newer cards until an unused card's weight halves), hot_cap, cards_per_summary, fold_min_age_hours "
+                     "(never fold a younger card), pin_threshold, behavioural_pin_boost, usage_boost, usage_boost_cap, "
+                     "dedup_threshold (raise it for coding facts where filenames/versions look alike but differ), lex_weight, "
+                     "entity_weight, recency_weight, trust_weight, retire_after_failures (failures in a row that retire a "
+                     "how-to), narrow_k, broad_k, relevance_floor (how strict recall is about meaning; LOWER it, e.g. 0.40, if "
+                     "reworded questions come back as 'closest match'), relevance_coverage (share of a question's words a card "
+                     "must cover), wiki_link, wiki_surface_sim (meaning score at which a stored card is offered as 'likely "
+                     "replaces'; raise it if suggestions are noise), wiki_link_sim (score at which a reworded fact replaces "
+                     "the old one by itself). autonomy='guided' (default, predictable) | 'auto' (self-manage, retune freely). "
+                     "user_requested=true means the HUMAN explicitly asked for THIS change: it applies even a guided-locked "
+                     "dial and lifts a soft lock, without switching mode — set it ONLY on a direct user instruction, never for "
+                     "your own tuning. lock=[keys] (or true) freezes dials, unlock=[keys] lifts a soft lock; keys in the "
+                     "SIGNAL_MEMORY_LOCK env are hard-locked: no agent can move them and the settings file cannot either. "
+                     "Persisted per scope (a swarm shares it), recomputed live. Returns applied, rejected_locked, "
+                     "user_overridden, clamped, locked, autonomy.",
      "inputSchema": {"type": "object", "properties": {
-         "autonomy": {"type": "string", "enum": ["guided", "auto"]},
-         "user_requested": {"type": "boolean"},
-         "importance_policy": {"type": "object"}, "decay_half_life": {"type": "number"},
-         "hot_cap": {"type": "integer"}, "cards_per_summary": {"type": "integer"},
-         "dedup_threshold": {"type": "number"},
-         "pin_threshold": {"type": "number"}, "behavioural_pin_boost": {"type": "number"},
-         "usage_boost": {"type": "number"}, "lex_weight": {"type": "number"},
-         "entity_weight": {"type": "number"}, "recency_weight": {"type": "number"},
-         "narrow_k": {"type": "integer"}, "broad_k": {"type": "integer"},
-         "wiki_link": {"type": "boolean"}, "wiki_surface_sim": {"type": "number"},
+         "autonomy": {"type": "string", "enum": ["guided", "auto"]}, "user_requested": {"type": "boolean"}, "importance_policy": {"type": "object"},
+         "decay_half_life": {"type": "number"}, "hot_cap": {"type": "integer"}, "cards_per_summary": {"type": "integer"},
+         "fold_min_age_hours": {"type": "number"}, "pin_threshold": {"type": "number"}, "behavioural_pin_boost": {"type": "number"},
+         "usage_boost": {"type": "number"}, "usage_boost_cap": {"type": "number"}, "dedup_threshold": {"type": "number"},
+         "lex_weight": {"type": "number"}, "entity_weight": {"type": "number"}, "recency_weight": {"type": "number"},
+         "trust_weight": {"type": "number"}, "retire_after_failures": {"type": "integer"}, "narrow_k": {"type": "integer"},
+         "broad_k": {"type": "integer"}, "relevance_floor": {"type": "number"}, "relevance_coverage": {"type": "number"},
+         "wiki_link": {"type": "boolean"}, "wiki_surface_sim": {"type": "number"}, "wiki_link_sim": {"type": "number"},
          "lock": {}, "unlock": {"type": "array"}}}},
     {"name": "use_scope",
      "description": "Situational (multi-project / swarm) — Switch which memory (scope) this session uses, on the fly — for an agent or orchestrator "

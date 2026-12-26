@@ -210,6 +210,9 @@ IMPORTANCE & PINS (what stays a first-class card forever):
 - PIN the standing staples: the user's tool choices, preferences, constraints, and rules — the things
   that define HOW to work for them. Add "pinned": true (or importance >= 0.85). Pinned cards are NEVER
   summarised/archived away, even when old and unchanged, so they're always instantly available.
+  To pin a card that is ALREADY stored ("pin that"), store it again with "pinned": true: no second
+  copy is made, and the reply names the card under 'pinned_existing'. A reply of "stored": 0 with
+  'already_stored' means memory already held it and nothing changed.
 - PINS ARE EXPLICIT. Your importance_policy makes matching cards RANK higher and SURVIVE decay longer;
   it does not pin them, and neither does being retrieved often. A pin comes from "pinned": true, from
   YOUR importance score clearing pin_threshold, or from a behavioural note (how-you-work) doing so.
@@ -217,7 +220,9 @@ IMPORTANCE & PINS (what stays a first-class card forever):
   becomes permanent and the lifecycle is switched off without anyone deciding it. The store reply
   and stats() warn with 'pins_saturating' when that is happening; unpin(ids) the non-staples.
 - Pins still UPDATE: when a staple changes (e.g. switched pytest -> Vitest), just store the new fact —
-  it supersedes the old one (the old is kept + annotated, never lost). Durable, not frozen.
+  it supersedes the old one (the old is kept + annotated, never lost). Durable, not frozen. A card
+  that replaces a card pinned by hand stays pinned, and the reply says so under 'pin_kept'; if the
+  rule should no longer always apply, unpin(ids).
 - WRONGLY PINNED? Call unpin(ids) to take a card off the pin set WITHOUT deleting or superseding it —
   never supersede a card just to un-pin it (that corrupts the [older] history with a fake change). The
   card stays current + retrievable and decays normally. This is the fix for a pin that no longer

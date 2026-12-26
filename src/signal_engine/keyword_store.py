@@ -68,11 +68,17 @@ class KeywordStore:
         self._signals: List[Signal] = []
         self._next_id = 0
         # A per-instance token makes new ids (``sig-<n>-<token>``) globally unique, so two agents
-        # sharing one scope file never mint the same id for different cards. ``_last_mtime`` lets a
-        # save skip the merge re-read unless another writer actually touched the file (keeps the
-        # single-writer path cheap — no O(n^2) on bulk ingest).
+        # sharing one scope file never mint the same id for different cards.
         self._token = uuid.uuid4().hex[:6]
+        # Two sessions on one project share this file. ``_stamp`` is what the file looked like when
+        # we last read or wrote it, so a save or a reload can tell whether someone else has written
+        # since (and the single-writer path stays cheap: one stat, no re-read). ``_on_disk`` is the
+        # ids it held then: a card we still hold that the file no longer has was deleted by the
+        # other session. ``_forgotten`` is the ids THIS session deleted: nothing brings them back.
+        self._stamp = None
         self._last_mtime: Optional[float] = None
+        self._on_disk: set = set()
+        self._forgotten: set = set()
         if path and os.path.exists(path):
             self._load()
 
@@ -82,6 +88,33 @@ class KeywordStore:
         except Exception:
             return []
 
+    def _read_rows(self):
+        """The rows on disk, or None when the file cannot be read as a list. None is not "empty":
+        a file that cannot be read says nothing about what another session did, so no card may be
+        dropped on its account."""
+        try:
+            with open(self._path) as f:
+                rows = json.load(f)
+        except Exception:
+            return None
+        return rows if isinstance(rows, list) else None
+
+    def _stat(self):
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _mark(self) -> None:
+        """Remember the file as it stands now, and which cards it holds."""
+        self._stamp = self._stat()
+        try:
+            self._last_mtime = os.path.getmtime(self._path)
+        except OSError:
+            self._last_mtime = None
+        self._on_disk = {s.signal_id for s in self._signals}
+
     def _seq_of(self, sid: str) -> int:
         parts = (sid or "").split("-")
         try:
@@ -89,42 +122,61 @@ class KeywordStore:
         except ValueError:
             return -1
 
-    def _load(self) -> None:
-        max_seq = -1
-        for d in self._rows_from(self._path):
+    def _take(self, rows) -> None:
+        """Hold exactly what these rows say, except a card this session deleted."""
+        self._signals, max_seq = [], -1
+        for d in rows:
             try:
                 s = Signal.from_dict(d)                 # skip a corrupt row, don't brick the store
             except Exception:
                 continue
+            if s.signal_id in self._forgotten:
+                continue
             self._signals.append(s)
             max_seq = max(max_seq, self._seq_of(s.signal_id or ""))
-        self._next_id = max_seq + 1
-        try:
-            self._last_mtime = os.path.getmtime(self._path)
-        except OSError:
-            self._last_mtime = None
+        self._next_id = max(self._next_id, max_seq + 1)
+        self._mark()
+
+    def _load(self) -> None:
+        self._take(self._rows_from(self._path))
 
     @property
     def path(self) -> Optional[str]:
         return self._path
+
+    def _drop(self, ids) -> int:
+        """Take cards out of what is held, and out of every summary's list of sources."""
+        before = len(self._signals)
+        self._signals = [s for s in self._signals if s.signal_id not in ids]
+        for s in self._signals:                     # keep summaries' source lists consistent
+            src = getattr(s, "source_ids", None)
+            if src:
+                kept = [i for i in src if i not in ids]
+                if len(kept) != len(src):
+                    s.source_ids = kept
+        return before - len(self._signals)
 
     def _save(self) -> None:
         if not self._path:
             return
         os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
         with _FileLock(self._path):
-            # If another agent sharing this scope wrote since we last did, MERGE their new cards in
-            # (union by id) so a concurrent ADD is never clobbered. Skipped when we're the sole writer
-            # (mtime unchanged) — the common case — so bulk ingest stays fast.
-            try:
-                changed = os.path.exists(self._path) and os.path.getmtime(self._path) != self._last_mtime
-            except OSError:
-                changed = False
-            if changed:
+            # Another session wrote since we last looked. What it ADDED is merged in, and what it
+            # DELETED is dropped here too: writing our older copy over the file used to bring a
+            # deleted card back. Skipped when we are the only writer (the stamp is unchanged), so
+            # bulk ingest stays fast.
+            now = self._stat()
+            rows = self._read_rows() if (now is not None and now != self._stamp) else None
+            if rows is not None:
+                there = {d.get("signal_id") for d in rows if isinstance(d, dict)}
+                gone = {s.signal_id for s in self._signals
+                        if s.signal_id in self._on_disk and s.signal_id not in there}
+                if gone:
+                    self._drop(gone)
                 have = {s.signal_id for s in self._signals}
-                for d in self._rows_from(self._path):
-                    sid = d.get("signal_id")
-                    if sid and sid not in have:
+                for d in rows:
+                    sid = d.get("signal_id") if isinstance(d, dict) else None
+                    if sid and sid not in have and sid not in self._forgotten:
                         try:
                             self._signals.append(Signal.from_dict(d))
                             have.add(sid)
@@ -135,10 +187,7 @@ class KeywordStore:
             with open(tmp, "w") as f:
                 json.dump([s.to_dict() for s in self._signals], f)
             os.replace(tmp, self._path)
-            try:
-                self._last_mtime = os.path.getmtime(self._path)
-            except OSError:
-                self._last_mtime = None
+            self._mark()
 
     def add(self, signals: Sequence[Signal]) -> None:
         for s in signals:
@@ -148,21 +197,27 @@ class KeywordStore:
             self._signals.append(s)
         self._save()
 
-    def sync(self) -> None:
-        """Reload from disk IF another process changed the file since our last load — so reads in a
-        SHARED scope reflect peers' writes (the swarm handshake / id_card stays current). Cheap when
-        unchanged (a single mtime stat, no reload); a full reload only when the file actually changed.
-        Called from the read-only peer-facing paths, never mid-write, so no unsaved change is lost."""
-        if not self._path or not os.path.exists(self._path):
-            return
-        try:
-            m = os.path.getmtime(self._path)
-        except OSError:
-            return
-        if m != self._last_mtime:
-            self._signals = []
-            self._next_id = 0
-            self._load()
+    def sync(self):
+        """Reload from disk IF another session changed the file since we last read or wrote it, so
+        this session sees what the other one saved, pinned, replaced or deleted. One stat when
+        nothing changed. Call it at the START of an operation, never between changing a card in
+        memory and saving it: every change here is saved at once, so nothing unsaved is lost.
+
+        Returns the ids whose card was added, removed or changed by the reload (so caches keyed
+        by id can be dropped), or None when nothing was reloaded. A file that cannot be read is
+        left alone: what is held in memory stays."""
+        if not self._path:
+            return None
+        now = self._stat()
+        if now is None or now == self._stamp:
+            return None
+        rows = self._read_rows()
+        if rows is None:
+            return None
+        before = {s.signal_id: s.to_dict() for s in self._signals}
+        self._take(rows)
+        after = {s.signal_id: s.to_dict() for s in self._signals}
+        return {i for i in set(before) | set(after) if before.get(i) != after.get(i)}
 
     def all_signals(self) -> List[Signal]:
         return list(self._signals)
@@ -188,15 +243,8 @@ class KeywordStore:
         drop = set(ids)
         if not drop:
             return 0
-        before = len(self._signals)
-        self._signals = [s for s in self._signals if s.signal_id not in drop]
-        removed = before - len(self._signals)
-        for s in self._signals:                     # keep summaries' source lists consistent
-            src = getattr(s, "source_ids", None)
-            if src:
-                kept = [i for i in src if i not in drop]
-                if len(kept) != len(src):
-                    s.source_ids = kept
+        self._forgotten |= drop                     # a merge or a reload must never bring these back
+        removed = self._drop(drop)
         if removed:
             self._save()
         return removed

@@ -34,6 +34,8 @@ _RECALL_MAX = 15              # auto-widen ceiling: never make an agent ask twic
                               # reach its own memory) — but do not hand back an unbounded dump
 _IMBALANCE_AFTER = 3          # consecutive stores with no recall before the result says so —
                               # and ONLY if there are cards the agent has not seen this session
+_ALREADY_NAMED = 5            # store reply: how many already-stored cards a "stored: 0" names
+_RECALL_ARCHIVE_ROOM = 3      # recall(): places kept for the best archived matches when active ones fill the reply
 _FULL_TEXT_TOP = 3            # recall(): the top cards are the likely ANSWER; they are never snippeted
 _RULE_SNIPPET = 600           # before_you_start(): a rule is followed, not skimmed — full unless long
 _PIN_SATURATION_MIN = 8       # warn about pins only once there are enough cards for it to matter
@@ -52,6 +54,19 @@ _CLOSEST_K = 3                # when NOTHING is relevant, show only a few, clear
 _BAR_BODY_WEIGHT = 0.5        # a query word only in a card's BODY is a mention: half a topical match
 _BAR_SUPPORT_SHARE = 2 / 3    # weak word evidence must be backed by meaning >= this share of
                               # relevance_floor (0.45 -> 0.30) whenever the embedder is live
+_BAR_STANDOUT_SHARE = 0.75    # A card that is clearly the BEST match by meaning passes a little under
+_BAR_STANDOUT_GAP = 0.10      # the floor: at this share of it or more, and ahead of every other current
+_BAR_STANDOUT_MIN_CARDS = 5   # card by this much. Measured on three labelled stores (106 cards, 91
+                              # answerable questions, 45 off-topic or chat lines): a reworded question
+                              # often puts the right card first at 0.34-0.44 with nothing else near
+                              # it, and the fixed floor called that a miss. With this rule 69 of 91
+                              # were answered against 61, no wrong card was let through and no
+                              # off-topic line matched (their best score was 0.29). Too few cards and
+                              # "ahead of the rest" means nothing, so small stores are left alone.
+_MEANING_LONG_WORDS = 120     # the embedding model reads a limited length of text (256 word pieces
+                              # for the default model). A longer card had its title and keywords cut
+                              # off, because they came last: measured 0.10 against 0.34 for the same
+                              # card. Past this many words they go first.
 _BAR_KEYWORD_ONLY = 0.5       # no embedder to back it up: body-only evidence must cover this much
 _BAR_UBIQUITY_MIN_CARDS = 8   # a word on the title/keywords of MORE THAN HALF the cards (a
 _BAR_UBIQUITY_SHARE = 0.5     # project's own name) tells cards apart from nothing. Half, not a
@@ -134,6 +149,68 @@ def _clamp_dial(key, val):
     if key == "fold_min_age_hours" and val is not None:
         return min(168.0, max(0.0, float(val)))           # 0 = fold at once, at most a week
     return val
+
+
+_NEGATIONS = frozenset("not no never without cannot don doesn didn isn aren won shouldn mustn".split())
+_ORDER_WORDS = frozenset("not no never without over instead than rather before after then from versus vs".split())
+# Words that pad a sentence without changing what it says: "we really prefer", "is currently",
+# "copy it onto the server". Kept short on purpose: a word missing from this list costs one extra
+# card that the reply offers as a replacement; a word wrongly on it could hide a real change.
+_PADDING = frozenset("really very just quite simply basically actually definitely certainly absolutely "
+                     "strongly highly truly also please now currently generally usually typically still "
+                     "always onto upon via using through".split())
+
+
+def _detail_changed(new_text, old_text) -> bool:
+    """Two near-identical sentences that do NOT say the same thing. Field check, 2026-12-25: the
+    duplicate check dropped 'The deploy region is Osaka' as a copy of '... is Tokyo', and the
+    changed value was lost without a word. A second check the same day found the first fix only
+    covered one- and two-word changes: 'run the release script' against 'press Deploy in the
+    dashboard', or the same rule with 'on a Tuesday' added, were still dropped. With filler and
+    padding words set aside and plurals folded:
+
+      one or two words replaced in place   'region is Tokyo' / 'region is Osaka'       -> changed
+      two words trading places, where order
+      carries meaning (not, over, before)  'tabs, not spaces' / 'spaces, not tabs'     -> changed
+      a negation on one side only          'we deploy on Fridays' / 'we do not deploy' -> changed
+      the same sentence with one stretch   'run the script' / 'press Deploy in the
+      of it replaced, added or removed     dashboard'; '... on a Tuesday' added        -> changed
+      anything else                        the same words reshuffled or padded out     -> a restatement
+
+    The last-but-one rule looks for a frame: the words the two sentences open and close with,
+    which must cover at least half of the shorter one. A sentence rebuilt around the same words
+    ('X holds the secrets' / 'the secrets live in X') has no such frame, so it stays a
+    restatement. A wrongly kept restatement costs one extra card, which the reply offers as a
+    replacement; a wrongly dropped change loses what the user said. So when unsure, keep."""
+    import re
+
+    def raw(t):
+        return re.findall(r"[a-z0-9]+", (t or "").lower())
+    ra, rb = raw(new_text), raw(old_text)
+    a = [_stem(w) for w in ra if w not in _STOP and w not in _PADDING]
+    b = [_stem(w) for w in rb if w not in _STOP and w not in _PADDING]
+    if a == b:
+        return False
+    order_matters = bool((set(ra) | set(rb)) & _ORDER_WORDS)
+    if len(a) == len(b):
+        moved = [i for i in range(len(a)) if a[i] != b[i]]
+        if len(moved) <= 2:
+            if sorted(a[i] for i in moved) != sorted(b[i] for i in moved):
+                return True                                # a different word in the same place
+            return order_matters                           # two words swapped: only if order matters
+    if (set(a) ^ set(b)) & _NEGATIONS:
+        return True                                        # a negation on one side only
+    n = min(len(a), len(b))
+    head = 0
+    while head < n and a[head] == b[head]:
+        head += 1
+    tail = 0
+    while tail < n - head and a[len(a) - 1 - tail] == b[len(b) - 1 - tail]:
+        tail += 1
+    mine, theirs = a[head:len(a) - tail], b[head:len(b) - tail]
+    if sorted(mine) == sorted(theirs):
+        return order_matters                               # the same words in another order
+    return head + tail >= max(2, (n + 1) // 2)             # one stretch differs inside a shared frame
 
 
 def _distinctive(t):
@@ -549,6 +626,28 @@ def wants_temporal(query: str) -> bool:
     return any(h in q for h in _TEMPORAL_HINTS)
 
 
+
+def _from_disk(fn):
+    """Start a call from what the memory file holds NOW. Two sessions on one project share the
+    file, and each used to work from the copy it read when it started: it did not see what the
+    other had saved, and its next save wrote its old copy of every card back, which undid a pin,
+    a reported outcome or a replacement made in the other session and brought a deleted card
+    back. Only the outermost call reloads: by then nothing in memory is unsaved."""
+    import functools
+
+    @functools.wraps(fn)
+    def call(self, *args, **kwargs):
+        depth = getattr(self, "_call_depth", 0)
+        if depth == 0:
+            self._catch_up()
+        self._call_depth = depth + 1
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._call_depth = depth
+    return call
+
+
 class DumbMemory:
     def __init__(self, store=None, hot_cap: int = 60, cards_per_summary: int = 10,
                  dedup_threshold: float = 0.6, embedder=None, narrow_k: int = 30,
@@ -608,6 +707,11 @@ class DumbMemory:
         # API" or "sprint review" pulls those specific cards up even when generic words (sprint,
         # deadline, api) make everything look similar. IDF downweights the common words automatically.
         self.lex_weight = lex_weight
+        self._changed = {}     # id(new card) -> stored cards it nearly copies but does not repeat
+        self._pin_carried = [] # this save's replacements that took over a hand-set pin
+        self._pin_applied = [] # cards already stored that this save pinned
+        self._already = []     # cards already stored that made this save's copy unnecessary
+        self._revived = []     # (new pinned card, its archived copy): stored afresh, copy marked older
         self._idf = None       # token -> idf (lazy, over the whole store)
         self._idf_stamp = None  # the store this table was built from (see _ensure_idf)
         self._tok_cache = {}   # signal_id -> token set
@@ -696,6 +800,8 @@ class DumbMemory:
         import os as _os
         self._locked: set = set()
         self._hard_locked: set = self._parse_lock(_os.getenv("SIGNAL_MEMORY_LOCK"))
+        self._hard_values: dict = self._parse_lock_values(_os.getenv("SIGNAL_MEMORY_LOCK"))
+        self._lock_ignored: dict = {}     # saved values the outside lock overrode at load
         # AUTONOMY: "guided" (default) — the lifecycle dials (decay, capacity, batch size, pins,
         # retrieval weights) are LOCKED, so memory behaves predictably and the agent works within it
         # (still stores/recalls/pins-per-card/supersedes/summarises-when-asked/cleans up). "auto" —
@@ -743,20 +849,35 @@ class DumbMemory:
         # filename/version/port/number (distinctive) OR a differing entity tag (keywords name the
         # subject, e.g. [auth] vs [payments]) keeps the fact. Prose restatements — no identifiers,
         # and keywords that are equal or a subset (refinement, not a conflict) — still collapse.
+        #
+        # A near-copy is only a copy if it SAYS the same thing. One that swaps a word, reorders the
+        # words or adds a "not" (``_detail_changed``) is kept, and noted in ``self._changed`` so the
+        # save reply can offer the card it resembles as a likely replacement.
         def _feat(s):
             txt = s.content or s.title
             return _words(txt), _distinctive(txt), frozenset(s.keywords or [])
-        existing = [_feat(s) for s in self.store.all_signals()
+        existing = [(_feat(s), s) for s in self.store.all_signals()
                     if s.is_fact and s.is_current and s.title != _SUMMARY_TITLE]
-        kept = []
+        kept, self._changed = [], {}
         for s in signals:
             if s.is_fact:
                 w, d, k = _feat(s)
-                if any(_jaccard(w, ew) >= self.dedup_threshold and d == ed
-                       and (k <= ek or ek <= k)                # compatible entities (subset), not a clash
-                       for ew, ed, ek in existing):
+                copy = None
+                for (ew, ed, ek), old in existing:
+                    if not (_jaccard(w, ew) >= self.dedup_threshold and d == ed
+                            and (k <= ek or ek <= k)):         # compatible entities (subset), not a clash
+                        continue
+                    if _detail_changed(s.content or s.title, old.content or old.title):
+                        if old.signal_id:                      # a stored card, not one from this batch
+                            self._changed.setdefault(id(s), []).append(old)
+                        continue
+                    copy = old
+                    break
+                if copy is not None and not self._revive(s, copy):
+                    if not self._pin_existing(s, copy) and copy.signal_id:
+                        self._already.append(copy)             # so "stored: 0" names what it found
                     continue
-                existing.append((w, d, k))
+                existing.append(((w, d, k), s))
             kept.append(s)
         return kept
 
@@ -779,6 +900,7 @@ class DumbMemory:
         cards are annotated ``[older]`` (kept + drillable, never deleted) so current memory stays
         clean. If the hot tier is now over cap, returns a 'please_summarise' instruction."""
         self._session["writes"] += 1
+        self._pin_carried, self._pin_applied, self._already, self._revived = [], [], [], []
         built, supersedes, sup_ids = [], [], set()
         # CREDENTIAL GUARD — enforced, not merely instructed. Runs before anything is built or
         # written, so a secret never reaches the store, the embedder, or the JSON file on disk.
@@ -792,7 +914,8 @@ class DumbMemory:
             if sup:
                 supersedes.append((s, list(sup)))
                 sup_ids.add(id(s))
-        salient = self.salience.filter(built).kept
+        sifted = self.salience.filter(built)
+        salient = sifted.kept
         # An explicit supersede is a stated correction -> bypass dedup so a similarly-worded update
         # still lands (lexical dedup can't tell a restatement from a changed value); dedup the rest.
         kept = self._dedup([s for s in salient if id(s) not in sup_ids]) + \
@@ -810,7 +933,10 @@ class DumbMemory:
                 s.created_at = now                             # episodic time (auto-stamped on store)
         self.store.add(kept)                                   # assigns signal_ids
         self._written_this_session.update(x.signal_id for x in kept)
-        n_sup = confirmed + self._apply_supersedes(supersedes, {id(s) for s in kept})
+        if self._pin_applied:
+            self._persist([o for o, _ in self._pin_applied])
+        n_sup = confirmed + self._apply_supersedes(
+            supersedes + [(new, [old.signal_id]) for new, old in self._revived], {id(s) for s in kept})
         self._stores_since_recall += 1
         result = {"stored": len(kept)}
         unseen = self._unconsulted()
@@ -870,6 +996,65 @@ class DumbMemory:
                     "'likely replaces' = the same fact with a new value: confirm by re-storing "
                     "with supersedes:[id]. 'same topic' = shares the subject, probably NOT a "
                     "replacement: link it only if the value genuinely changed.")
+        # A near-copy with a detail changed (see ``_dedup``) is offered as a likely replacement even
+        # with no embedder: this is the one supersede hint keyword search can give.
+        taken = {a["old"] for a in result.get("auto_superseded") or []}
+        for s in kept:
+            for old in self._changed.get(id(s), []):
+                offers = result.setdefault("possible_supersedes", {}).setdefault(s.signal_id, [])
+                if old.signal_id in taken or not old.is_current or any(o["id"] == old.signal_id for o in offers):
+                    continue
+                offers.append({"id": old.signal_id, "title": old.title, "match": "same sentence, one detail changed"})
+            if result.get("possible_supersedes", {}).get(s.signal_id) == []:
+                del result["possible_supersedes"][s.signal_id]
+        if result.get("possible_supersedes") == {}:
+            del result["possible_supersedes"]
+        if result.get("possible_supersedes") and "supersede_note" not in result:
+            result["supersede_note"] = (
+                "'same sentence, one detail changed' = nearly word for word a card already stored, "
+                "with part of it replaced, added, removed, reordered or negated. If the new card "
+                "replaces it, store it again with supersedes:[id]; if both are true, leave them.")
+        self._changed = {}
+        if sifted.dropped:
+            # The last save that stored nothing without saying why.
+            result["not_stored"] = [{"title": d.signal.title, "importance": round(float(d.signal.importance_base or 0.0), 2)}
+                                    for d in sifted.dropped[:_ALREADY_NAMED]]
+            if len(sifted.dropped) > _ALREADY_NAMED:
+                result["not_stored_more"] = len(sifted.dropped) - _ALREADY_NAMED
+            result["not_stored_note"] = (
+                f"Scored under {self.salience.threshold:g}, the least a card needs to be kept, so "
+                "these were not stored. Store one again with a higher importance if it is worth "
+                "remembering.")
+        pinned_now = [{"id": o.signal_id, "title": o.title} for o, was_stored in self._pin_applied if was_stored]
+        if pinned_now:
+            result["pinned_existing"] = pinned_now
+            result["pinned_note"] = (
+                "This was already in memory, so no new card was stored. The card that was there "
+                "is now pinned as a standing rule and will not be folded away. unpin(ids) "
+                "reverses this.")
+        if self._already:
+            seen, named = set(), []
+            for o in self._already:
+                if o.signal_id not in seen:
+                    seen.add(o.signal_id)
+                    entry = {"id": o.signal_id, "title": o.title}
+                    if self.is_pinned(o):
+                        entry["pinned"] = True             # already a standing rule: nothing to add
+                    named.append(entry)
+            result["already_stored"] = named[:_ALREADY_NAMED]
+            if len(named) > _ALREADY_NAMED:
+                result["already_stored_more"] = len(named) - _ALREADY_NAMED
+            result["already_stored_note"] = (
+                "Memory already holds this, so nothing was stored or changed. To change the fact, "
+                "store the new text with supersedes:[id]. To make it a standing rule, store it "
+                "with pinned:true.")
+        if self._pin_carried:
+            # Said in the reply, where the assistant is already reading: it did not ask for a pin
+            # on the new card, so it has to be told there is one and how to take it off.
+            result["pin_kept"] = self._pin_carried
+            result["pin_note"] = (
+                "The card replaced here was pinned as a standing rule, so the card that replaces "
+                "it is pinned too. If it should no longer always apply, unpin(ids).")
         # EVERY WRITE IS ALSO A READ (field report, 2026-09-29). An agent that never recalls still
         # reads its save replies, so the reply names what memory already holds on the same subject.
         # Titles only — full text would take a 13-char reply to ~2,250 — and behind the same
@@ -1053,6 +1238,44 @@ class DumbMemory:
                 hits += found
         return hits
 
+    def _pin_existing(self, new, old) -> bool:
+        """"Pin that", said about a card the memory already holds. The assistant is told to store
+        the card again with ``pinned: true``. That copy is dropped as a duplicate, so the pin has
+        to land on the card that stays. It used to land nowhere: the reply said ``stored: 0`` and
+        nothing was pinned, also after ``unpin``, whose own text says this call pins a card again.
+        An explicit pin outranks an earlier unpin, because it is the later instruction."""
+        if not getattr(new, "pinned", False):
+            return False
+        if getattr(old, "pinned", False) and not getattr(old, "no_pin", False):
+            return False                                   # already a standing rule
+        old.pinned, old.no_pin = True, False
+        self._pin_applied.append((old, bool(old.signal_id)))
+        return True
+
+    def _revive(self, new, old) -> bool:
+        """A pin asked for on a card that was folded away. A pin means "keep this to hand", so
+        the pinned copy is stored afresh and the archived one becomes its older version, kept
+        under its summary as before. Pinning the archived card where it lies would leave a
+        standing rule that no briefing shows."""
+        if getattr(new, "pinned", False) and getattr(old, "archived", False) and old.signal_id:
+            self._revived.append((new, old))
+            return True
+        return False
+
+    def _carry_pin(self, old, new) -> bool:
+        """A card that replaces a hand-pinned card is pinned too. A pin set by hand means "this
+        always applies"; the same rule in new words, or with a new value, is still that rule,
+        and nothing told the memory otherwise. Without this a standing rule silently stopped
+        being one the moment it was saved again: the old card is no longer current, so it is no
+        longer pinned, and the new card never carried the flag. Only a pin set by hand travels.
+        A pin derived from a score follows the new card's own score. ``unpin`` takes it off."""
+        if (getattr(old, "pinned", False) and not getattr(old, "no_pin", False)
+                and not getattr(new, "pinned", False) and not getattr(new, "no_pin", False)):
+            new.pinned = True
+            self._pin_carried.append({"id": new.signal_id, "replaces": old.signal_id})
+            return True
+        return False
+
     def _confirm_on_existing(self, kept, supersedes):
         """A new card that carries ``supersedes`` and is word-for-word a card ALREADY current in
         the store is a confirmation, not a new fact: mark the named old cards superseded by the
@@ -1078,11 +1301,17 @@ class DumbMemory:
             if twin is None or id(new_sig) not in kept_ids:
                 left.append((new_sig, old_ids))
                 continue
+            did = self._pin_existing(new_sig, twin)       # written after the add, with the others
             for oid in old_ids:
                 old = by_id.get(oid)
                 if old is not None and old.signal_id != twin.signal_id and old.is_current:
                     old.superseded_by = twin.signal_id
                     changed.append(old)
+                    did = True
+                    if self._carry_pin(old, twin):
+                        changed.append(twin)
+            if not did:
+                self._already.append(twin)                 # nothing to link, nothing to pin
             drop.add(id(new_sig))
         if changed:
             if hasattr(self.store, "update_many"):
@@ -1090,7 +1319,8 @@ class DumbMemory:
             else:
                 for s in changed:
                     self.store.update(s)
-        return len(changed), [s for s in kept if id(s) not in drop], left
+        links = sum(1 for s in changed if s.superseded_by)
+        return links, [s for s in kept if id(s) not in drop], left
 
     def _apply_supersedes(self, supersedes, kept_ids) -> int:
         """Mark each named old card superseded_by the surviving new card (agent-driven, no LLM).
@@ -1108,6 +1338,8 @@ class DumbMemory:
                 if old is not None and old.signal_id != new_sig.signal_id and old.is_current:
                     old.superseded_by = new_sig.signal_id
                     changed.append(old)
+                    if self._carry_pin(old, new_sig):
+                        changed.append(new_sig)
         if changed:
             if hasattr(self.store, "update_many"):
                 self.store.update_many(changed)
@@ -1142,11 +1374,20 @@ class DumbMemory:
     def _ensure_emb(self, sigs) -> None:
         need = [s for s in sigs if s.signal_id not in self._emb_cache]
         if need:
-            vecs = self._embed([self._embed_text(s) for s in need])
+            vecs = self._embed([self._meaning_text(s) for s in need])
             if vecs is None:
                 return
             for s, v in zip(need, vecs):
                 self._emb_cache[s.signal_id] = v
+
+    def _meaning_text(self, s: Signal) -> str:
+        """What the embedding model is given for a card. A normal card is its ``_embed_text``
+        (content, title, keywords). A LONG card puts the title and keywords first, because the
+        model stops reading after a fixed length and they used to fall off the end."""
+        body = s.content or ""
+        if len(body.split()) <= _MEANING_LONG_WORDS:
+            return self._embed_text(s)
+        return " ".join(filter(None, [s.title, " ".join(s.keywords or []), body]))
 
     def _wiki_link(self, kept, prior, explicit_ids) -> dict:
         """Entity-canonical linking (the 'living wiki' loop). For each NEW current fact card, find
@@ -1163,7 +1404,7 @@ class DumbMemory:
         self._ensure_emb(new_cards + prior)
         if self._embed_failed:                             # no vectors -> no meaning-matching to do
             return {}                                      # (storing must still succeed)
-        possible, auto, used_old = {}, [], set()
+        possible, auto, used_old, repinned = {}, [], set(), []
         for s in new_cards:
             sv, stoks = self._emb_cache[s.signal_id], self._salient_tokens(s)
             scored = []
@@ -1198,8 +1439,10 @@ class DumbMemory:
                 used_old.add(top_old.signal_id)
                 auto.append({"new": s.signal_id, "old": top_old.signal_id, "sim": round(top_cos, 3)})
                 possible.pop(s.signal_id, None)                # resolved -> drop from surfaced list
+                if self._carry_pin(top_old, s):                # the memory made this link itself, so
+                    repinned.append(s)                         # the memory keeps the rule standing
         if used_old:
-            self._persist([o for o in prior if o.signal_id in used_old])
+            self._persist([o for o in prior if o.signal_id in used_old] + repinned)
         return {"possible_supersedes": possible, "auto_superseded": auto}
 
     def store_summary(self, text: str, source_ids: List[str], keywords=None,
@@ -1218,6 +1461,20 @@ class DumbMemory:
         guard = _guard_note(found)
         by_id = {s.signal_id: s for s in self.store.all_signals()}
         batch = [by_id[i] for i in source_ids if i in by_id]
+        # A pin means "keep this to hand". The memory never names a pinned card in a fold request,
+        # and it does not fold one it is handed either: a rule folded by mistake left the standing
+        # rules without a word.
+        staying = [s for s in batch if self.is_pinned(s)]
+        left = {}
+        if staying:
+            out = {s.signal_id for s in staying}
+            batch = [s for s in batch if s.signal_id not in out]
+            source_ids = [i for i in source_ids if i not in out]
+            left = {"left_to_hand": [{"id": s.signal_id, "title": s.title} for s in staying],
+                    "left_to_hand_note": ("Pinned cards are never folded, so these stay to hand. "
+                                          "unpin(ids) first if one should fade like the rest.")}
+            if not batch and not summary_id:
+                return {"archived": 0, **left, **self._after_folding(), **guard}
         manifest = "; ".join((s.title or "")[:50] for s in batch)
         if keywords:
             kw = keywords
@@ -1240,13 +1497,13 @@ class DumbMemory:
             self._idf = None
             self._persist(batch + [existing])
             return {"summary_id": existing.signal_id, "refreshed": True, "archived": len(batch),
-                    **self._after_folding(), **guard}
+                    **left, **self._after_folding(), **guard}
         summ = fact_signal(title=_SUMMARY_TITLE, content=text, description=manifest,
                            keywords=kw, importance_base=0.6)
         summ.source_ids = list(source_ids)
         self._persist(batch)
         self.store.add([summ])
-        return {"summary_id": summ.signal_id, "archived": len(batch), **self._after_folding(), **guard}
+        return {"summary_id": summ.signal_id, "archived": len(batch), **left, **self._after_folding(), **guard}
 
     def _after_folding(self) -> dict:
         """What a summary changed, in the numbers stats() reports. Field report 2026-10-02: "it said
@@ -1411,7 +1668,7 @@ class DumbMemory:
                 "body": frozenset(_bar_words(self._embed_text(s)) | self._entities_of(s))}
         return c
 
-    def _relevance(self, query, signals) -> dict:
+    def _relevance(self, query, signals, standout: bool = False) -> dict:
         """Per-card evidence that a card is actually ABOUT the query — separate from its rank.
 
         Returns {signal_id: {"lex", "about", "ent", "cos", "relevant"}}.
@@ -1493,7 +1750,28 @@ class DumbMemory:
                             or lex >= max(self.relevance_coverage, _BAR_KEYWORD_ONLY))
             out[s.signal_id] = {"lex": round(lex, 3), "about": about, "ent": round(ent, 3),
                                 "cos": round(cos, 3), "relevant": bool(relevant)}
+        if standout and qv is not None:
+            self._let_a_clear_winner_through(out, signals)
         return out
+
+    def _let_a_clear_winner_through(self, out, signals) -> None:
+        """One more way over the bar, for recall only: the card that is clearly the best match by
+        MEANING. A fixed floor reads "0.42, and nothing else above 0.19" as a miss; a person reads
+        it as the answer. So the best current card passes if it reaches ``_BAR_STANDOUT_SHARE`` of
+        ``relevance_floor`` and leads the next best current card by ``_BAR_STANDOUT_GAP``. Older
+        versions of a fact are left out of the comparison (a card and its own previous version
+        score alike), and it never applies to a handful of cards, to the save-time ``related``
+        list or to archived cards. The card is marked ``stands_out`` so the reply can say so."""
+        scored = sorted(((out[s.signal_id]["cos"], s.signal_id) for s in signals
+                         if s.is_current and s.signal_id in out and s.signal_id in self._emb_cache),
+                        reverse=True)
+        if len(scored) < _BAR_STANDOUT_MIN_CARDS:
+            return
+        (best, best_id), (runner_up, _) = scored[0], scored[1]
+        if (not out[best_id]["relevant"] and best >= self.relevance_floor * _BAR_STANDOUT_SHARE
+                and best - runner_up >= _BAR_STANDOUT_GAP):
+            out[best_id]["relevant"] = True
+            out[best_id]["stands_out"] = True
 
     def _embedder_note(self) -> dict:
         """Surfaced ONLY when the configured embedder actually failed, so a healthy response is
@@ -1616,7 +1894,7 @@ class DumbMemory:
             hot = sorted(hot, key=self._time_key)      # "what order / before / after" -> chronological
         limit = max(0, int(limit))
 
-        rel = self._relevance(query, hot)
+        rel = self._relevance(query, hot, standout=True)
         if query:
             relevant = [x for x in hot if rel.get(x.signal_id, {}).get("relevant")]
         else:
@@ -1624,7 +1902,7 @@ class DumbMemory:
         # ARCHIVED cards are kept for exactly this. Field report 2026-10-02: a summary folded
         # fresh gotchas away and recall then answered "nothing stored" about something that was
         # stored. They are judged by the same bar and come AFTER every active card that cleared it.
-        from_archive = set()
+        from_archive, found = set(), []
         if query:
             archived = [x for x in self.store.all_signals()
                         if x.archived and x.is_current and not getattr(x, "retired", False)
@@ -1647,7 +1925,18 @@ class DumbMemory:
         matched = bool(relevant)
 
         if matched:
-            picked = relevant[:max(limit, min(len(relevant), _RECALL_MAX))]
+            room = max(limit, min(len(relevant), _RECALL_MAX))
+            picked = relevant[:room]
+            if from_archive and len(relevant) > room:
+                # A card is folded away on the promise that it can be found again. Archived matches
+                # come last, so a question that many active cards match used to cut every one of
+                # them, however exact (found by a run with 26 near-identical active cards: the
+                # archived card whose title WAS the question never came back). The best few keep
+                # a place; the cards that give way are the weakest active matches.
+                active = [x for x in relevant if x.signal_id not in from_archive]
+                kept = found[:min(_RECALL_ARCHIVE_ROOM, room)]
+                picked = active[:room - len(kept)] + kept
+                picked += [x for x in found[len(kept):]][:room - len(picked)]
             cut = len(relevant) - len(picked)
         else:
             picked = hot[:min(limit, _CLOSEST_K)] if limit else []
@@ -1678,6 +1967,9 @@ class DumbMemory:
                 card["standing_rule"] = True
             if x.signal_id in from_archive:
                 card["archived"] = True                 # folded into a summary; still the original
+            if rel.get(x.signal_id, {}).get("stands_out"):
+                card["match"] = ("best match by meaning, a little under the usual bar: "
+                                 "check it answers the question before relying on it")
             cards.append(card)
 
         summaries = self._summaries()
@@ -1756,6 +2048,10 @@ class DumbMemory:
                 **({"action_required": outstanding} if outstanding else {}),
                 **self._role_check(),
                 "standing_rules": rules,
+                **({"standing_rules_more": len(pinned) - len(rules),
+                    "standing_rules_note": (f"{len(pinned) - len(rules)} more pinned rules are not shown "
+                                            "here. They apply too: list(pinned=true) names them all.")}
+                   if len(pinned) > len(rules) else {}),
                 "about_this": found.get("cards", []) if found.get("matched") else [],
                 "matched": found.get("matched", False),
                 "shown": found.get("shown", ""),
@@ -2127,7 +2423,7 @@ class DumbMemory:
         """The memory's EARNED track record — derived, never stored, so it can't be inflated. Health
         (how big/loaded) + what procedures have proven to work vs been retired for failing. This is
         the CV an agent shows on a handshake: 'here's what I've been shown works.'"""
-        self.store.sync()                                  # peers' latest outcomes count too
+        self._catch_up()                                   # peers' latest outcomes count too
         cards = self.store.all_signals()
         validated = [s for s in cards
                      if getattr(s, "wins", 0) and not getattr(s, "retired", False)]
@@ -2212,7 +2508,7 @@ class DumbMemory:
         """Read the swarm's context cards — every agent's current profile (or one agent's). This is
         how agents coordinate: understand who else is on the task and what each is doing."""
         import json
-        self.store.sync()                                  # reflect peers' latest writes (shared scope)
+        self._catch_up()                                   # reflect peers' latest writes (shared scope)
         cards = []
         for s in self.store.all_signals():
             if s.title != _CONTEXT_TITLE or s.archived:
@@ -2304,6 +2600,17 @@ class DumbMemory:
             f"standing rules (tools, conventions, constraints); score routine facts below "
             f"{self.pin_threshold:g}; unpin(ids) the ones that are not staples.")}
 
+    def _catch_up(self) -> None:
+        """Take in what another session wrote to the file, and forget what was worked out from
+        the cards it changed."""
+        sync = getattr(self.store, "sync", None)
+        changed = sync() if callable(sync) else None
+        if changed:
+            for cache in (self._emb_cache, self._tok_cache, self._bar_cache, self._ent_cache):
+                for sid in changed:
+                    cache.pop(sid, None)
+            self._idf = None
+
     def _unconsulted(self) -> list:
         """Current cards this process did NOT write: earlier sessions' cards, or other agents' on a
         shared scope. These are what a recall can actually ADD to the agent's context."""
@@ -2315,7 +2622,9 @@ class DumbMemory:
         threshold. Pinned cards are
         exempt from decay/archival — they stay first-class index cards (updatable via versioning). A
         superseded [older] version is never pinned — so correcting a pinned staple lets the OLD value
-        decay while the NEW one inherits protection. ``no_pin`` (set by unpin()) forces a
+        decay while the NEW one inherits protection: a pin set by hand travels to the card that
+        replaces it (``_carry_pin``), and a pin derived from a score follows the new card's own
+        score. ``no_pin`` (set by unpin()) forces a
         card OFF the pin set even if its importance would otherwise derive a pin — the escape hatch for
         a card the policy keeps re-pinning. The derived check is UNCAPPED so re-tuning the
         threshold/policy stays effective."""
@@ -2328,7 +2637,7 @@ class DumbMemory:
         tiny (~0.6 KB/card on disk), so disk is never the issue; this flags when the card count gets
         big enough that cold-load embedding + per-query scan slow down (fix: hierarchical
         consolidation — summarise the summaries — and/or persist embeddings)."""
-        self.store.sync()                                  # reflect peers' latest writes (shared scope)
+        self._catch_up()                                   # reflect peers' latest writes (shared scope)
         cards = self.store.all_signals()
         hot = self._hot()
         archived = [s for s in cards if getattr(s, "archived", False)]
@@ -2377,11 +2686,13 @@ class DumbMemory:
              "sets": 'configure(importance_policy={"persona": ..., "boost_keywords": [...]})',
              "if_they_dont_care": "infer it from what they are working on, and say what you chose"},
 
-            {"ask": "How long should I hold on to things you stop referring to?",
-             "why": "unused detail fades so the useful stuff stays sharp; pinned items never fade",
-             "options": ["'fade fast' — a few weeks",
-                         "'as it comes' — a few months (current default)",
-                         "'keep everything' — effectively forever"],
+            {"ask": "How quickly should things you stop referring to fade?",
+             "why": "unused detail fades so the useful stuff stays sharp; pinned items never fade. "
+                    "Fading is counted in newer cards, not in days: a card loses half its weight "
+                    "once this many newer cards have been saved after it",
+             "options": ["'fade fast' — half the weight after 45 newer cards",
+                         "'as it comes' — after 150 newer cards (current default)",
+                         "'keep everything' — after 1,000 newer cards, which is close to never"],
              "sets": "configure(decay_half_life=45|150|1000, user_requested=true)",
              "if_they_dont_care": "leave it at 150"},
 
@@ -2531,12 +2842,19 @@ class DumbMemory:
         soft = sorted(self._locked - self._hard_locked)
         hard = sorted(self._hard_locked)
         current = {"importance_policy": self.importance_policy or None,
-                   "decay_half_life": self.decay_half_life, "hot_cap": self.hot_cap,
-                   "cards_per_summary": self.cards_per_summary, "pin_threshold": self.pin_threshold,
-                   "dedup_threshold": self.dedup_threshold,
-                   "lex_weight": self.lex_weight, "entity_weight": self.entity_weight,
-                   "recency_weight": self.recency_weight, "trust_weight": self.trust_weight,
-                   "retire_after_failures": self.retire_after_failures, "wiki_link": self.wiki_link}
+                   **{k: getattr(self, k) for k in _CONFIGURABLE},      # every dial, none left unnamed
+                   "wiki_link": self.wiki_link}
+        locked_info = None
+        if soft or hard:
+            locked_info = {"soft": soft, "hard": hard}
+            if hard:                                # what the outside lock holds each dial at
+                locked_info["held_at"] = {k: getattr(self, k) for k in hard if k != "importance_policy"}
+            if self._lock_ignored:
+                locked_info["settings_file_ignored"] = self._lock_ignored
+                locked_info["note"] = (
+                    "The settings file holds other values for these dials. They were NOT applied: "
+                    "a dial locked from outside takes the value written in the lock "
+                    "(SIGNAL_MEMORY_LOCK=name=value) or its built-in default. Tell the user.")
         can_ask = [
             {"say": "you're my <role>; prioritise <X>",
              "changes": "what memory keeps + pins first (importance_policy)", "works": "either mode, at once"},
@@ -2557,6 +2875,10 @@ class DumbMemory:
              "works": "auto: freely; guided: on your say-so"},
             {"say": "weight recent / exact-term matches more",
              "changes": "retrieval weights", "works": "auto: freely; guided: on your say-so"},
+            {"say": "be less strict when you look things up / you keep saying nothing matches",
+             "changes": "how sure recall must be that a card is about the question (relevance_floor — "
+                        "lower it, e.g. 0.40, to answer more loosely worded questions)",
+             "works": "auto: freely; guided: on your say-so"},
             {"say": "manage your own memory / stop checking with me",
              "changes": "autonomy -> auto (full self-management)", "works": "unless autonomy is hard-locked"},
             {"say": "lock these settings / don't change X",
@@ -2616,7 +2938,7 @@ class DumbMemory:
                 **({"action_required": action_required} if action_required else {}),
                 **({"first_run_approach": _FIRST_RUN_APPROACH,
                     "first_run_questions": self._first_run_questions()} if first_run else {}),
-                "locked": ({"soft": soft, "hard": hard} if (soft or hard) else None),
+                "locked": locked_info,
                 "yours_in_any_mode": ["importance_policy", "store", "pin", "unpin", "supersede",
                                       "recall", "summarise", "delete", "scope", "context/id cards"],
                 "locked_in_guided": (sorted(self._GUIDED_LOCKED) if self.autonomy == "guided" else []),
@@ -2685,7 +3007,29 @@ class DumbMemory:
         keys = cls._LOCKABLE | {"autonomy"}
         if str(val).strip().lower() == "all":
             return set(keys)
-        return {k.strip() for k in str(val).split(",") if k.strip() in keys}
+        names = {k.split("=", 1)[0].strip() for k in str(val).split(",")}
+        return {k for k in names if k in keys}
+
+    @classmethod
+    def _parse_lock_values(cls, val) -> dict:
+        """The values an outside lock HOLDS its dials at: ``hot_cap=80,decay_half_life=200``. A
+        dial named without a value is held at its built-in default. Either way a locked dial's
+        value comes from outside the project folder, where the settings file cannot reach it."""
+        out = {}
+        for part in str(val or "").split(","):
+            if "=" not in part:
+                continue
+            key, raw = (x.strip() for x in part.split("=", 1))
+            try:
+                if key in _CONFIGURABLE:
+                    out[key] = _clamp_dial(key, _CONFIGURABLE[key](raw))
+                elif key == "autonomy" and raw.lower() in ("guided", "auto"):
+                    out[key] = raw.lower()
+                elif key == "wiki_link" and raw.lower() in ("on", "off", "true", "false"):
+                    out[key] = raw.lower() in ("on", "true")
+            except (TypeError, ValueError):
+                continue                                   # an unreadable value: held at the default
+        return out
 
     def _apply_config(self, settings: dict, persist: bool, force: bool = False) -> dict:
         settings = settings or {}
@@ -2804,15 +3148,27 @@ class DumbMemory:
         import json
         import os
         cp = self._config_path()
+        cfg = None
         if cp and os.path.exists(cp):
             try:
                 cfg = json.load(open(cp))
             except Exception:
-                return
+                cfg = None                                       # unreadable: defaults, and the lock's values
+        if isinstance(cfg, dict):
             locked = set(cfg.get("_locked") or [])
-            self._apply_config(cfg, persist=False, force=True)   # apply saved values, bypass locks
+            # A dial held by the OUTSIDE lock does not take its value from this file. Field check,
+            # 2026-12-25: the file was applied with every lock lifted, so a dial edited by hand in
+            # the project folder took effect in spite of SIGNAL_MEMORY_LOCK. The role settings
+            # are the exception: they have no other home, so a locked role is still read here.
+            held = self._hard_locked - {"importance_policy"}
+            self._lock_ignored = {k: cfg[k] for k in held
+                                  if k in cfg and cfg[k] != self._hard_values.get(k, getattr(self, k, None))}
+            cfg = {k: v for k, v in cfg.items() if k not in held}
+            self._apply_config(cfg, persist=False, force=True)   # saved values for everything else
             self._policy_set_at = cfg.get("_policy_set_at")
             self._locked = locked - self._hard_locked
+        if self._hard_values:                                    # the lock's own values, file or no file
+            self._apply_config(dict(self._hard_values), persist=False, force=True)
 
     def _touch(self, sigs) -> None:
         """Record a retrieval — feeds the usage boost so used cards resist decay, and stamps last_used
@@ -2908,3 +3264,12 @@ class DumbMemory:
             picked = sorted(picked, key=self._time_key)     # reconstruct the timeline for the answer
         self._touch(picked)                                 # retrieval boosts importance (usage)
         return picked
+
+
+
+for _name in ("store_signals", "relabel", "store_summary", "candidates", "drill", "recall",
+              "before_you_start", "import_notes", "get", "list_cards", "procedure_outcome", "unpin",
+              "cold_cards", "delete", "set_context_card", "id_card", "context_cards", "stats",
+              "guidance", "knowledge_gaps"):
+    setattr(DumbMemory, _name, _from_disk(getattr(DumbMemory, _name)))
+del _name

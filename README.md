@@ -4,15 +4,16 @@ Long-term memory for Claude Code that runs entirely on your machine.
 
 Claude forgets everything between sessions. Signal Memory gives it a memory it manages itself: as you
 work, it saves the things worth keeping (decisions and why they were made, commands, gotchas, your
-preferences) as small cards, and recalls them the next time they matter. No account, no API key, and
-nothing you store leaves your computer.
+preferences) as small cards, and recalls them the next time they matter. No account and no API key.
+The plugin itself sends nothing anywhere: a recalled card goes to your Claude session, like any file
+Claude reads.
 
 ## What you get
 
 - **Recall that finds what a question is about.** Cards are ranked by meaning, words and names, and a
   search that finds nothing says so instead of guessing.
-- **Standing rules.** Important cards can be pinned so they always apply, and they are listed at the
-  start of each session.
+- **Standing rules.** Important cards can be pinned so they always apply, and they are named in the
+  first memory reply of each session.
 - **Facts that know how they are known.** Each card records whether it was seen, told or assumed, and
   whether it can change. Recall flags the ones to re-check before relying on them.
 - **A lifecycle that never deletes.** When memory fills up, older cards are folded into summaries and
@@ -27,7 +28,8 @@ nothing you store leaves your computer.
 - **Python 3.10 or newer, available as `python3` on your PATH.** The memory server is plain Python with
   no other packages, so nothing else is needed. If `python3` is older, the server stops at start and
   says so.
-- macOS or Linux. Windows should work but has not been tested yet.
+- macOS or Linux. Windows is not supported yet: it has not been tested, and both the start command
+  (`python3`) and the way the launcher hands over to the server are written for macOS and Linux.
 
 ## What the plugin runs
 
@@ -58,7 +60,8 @@ Then restart Claude Code.
 Full search also ranks cards by meaning, using a small model that runs on your computer. It is **off
 by default**, and the plugin never installs or downloads it for you. To turn it on:
 
-1. Install the library for the same `python3` the plugin uses (about 800 MB with its dependencies):
+1. Install the library for the same `python3` the plugin uses. With its dependencies it is about
+   800 to 900 MB on a Mac, and several GB on Linux, where the standard install brings GPU libraries:
 
    ```bash
    python3 -m pip install --user sentence-transformers
@@ -85,8 +88,9 @@ keywords. Search results always say which ran (`ranked: "hybrid"` or `"keyword"`
 
 ## Tested
 
-Signal Memory has an extensive automated test suite (over 600 tests) and has been run end to end
-through real Claude Code sessions, including clean installs from this repository.
+Signal Memory is developed with an automated test suite of over 600 tests. The tests are kept with
+the development code, not in this repository. Each release is also run end to end, including a clean
+install from this repository.
 
 ## Where your memory lives
 
@@ -109,10 +113,27 @@ You can talk to your agent about its memory in plain words:
 - "Forget that." (the one permanent delete)
 - "What can I change about how you remember things?"
 
+## Who controls the settings
+
+Memory has about twenty settings, such as how much stays to hand and how strict recall is.
+
+- **Guided mode (the default).** Your agent does not change the settings on its own. It changes one
+  when you ask for it.
+- **Auto mode.** Your agent may tune the settings itself. Ask it to manage its own memory settings
+  to switch, and to go back to guided to return.
+- **A lock from outside.** To put a setting beyond your agent's reach, name it in the
+  `SIGNAL_MEMORY_LOCK` environment variable before you start Claude Code, for example
+  `SIGNAL_MEMORY_LOCK=hot_cap=80,relevance_floor` (or `all`). A locked setting takes the value
+  written there, or its built-in default, and ignores the settings file. Your agent's role
+  (`importance_policy`) can be locked against changes too, but it is still read from that file.
+
+These are guard rails for a helpful agent, not a security boundary: your agent can read and edit
+the files in your project, memory files included.
+
 ## Privacy
 
-Everything you store stays on your computer. See [PRIVACY.md](PRIVACY.md) for exactly what is
-downloaded and when. Licence: MIT.
+Everything is stored on your computer, and the plugin sends nothing. See [PRIVACY.md](PRIVACY.md)
+for exactly what is downloaded and when. Licence: MIT.
 
 ## Troubleshooting
 
