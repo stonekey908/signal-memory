@@ -30,7 +30,9 @@ Claude reads.
 - **Facts that know how they are known.** Each card records whether it was seen, told or assumed, and
   whether it can change. Recall flags the ones to re-check before relying on them.
 - **A lifecycle that never deletes.** When memory fills up, older cards are folded into summaries and
-  archived. They stay searchable.
+  archived. They stay searchable: a folded card that matches a question comes back in its place
+  among the others, and the reply lists the summary it was folded into (the first three with
+  their own words, which say what else is filed there).
 - **Memory per project.** Each project gets its own memory, stored in that project's folder.
 - **Languages.** Search is built for English and other languages written in the Latin alphabet.
   Cards in other scripts (Japanese, Russian, Arabic and others) are stored whole and can be
@@ -141,6 +143,14 @@ You can talk to your agent about its memory in plain words:
 
 Memory has about twenty settings, such as how much stays to hand and how strict recall is.
 
+From version 0.1.8 recall starts out less strict than before, so that it finds more cards that are
+worded differently from the question. Replies are longer for it, roughly half as long again. This
+strictness acts only with full search; with keyword search nothing changes. A memory that was
+already in use moves to the new starting point too, unless its strictness had been set to another
+value or your agent had locked it. Where its settings had been saved, your agent is told at the
+start of a session that has full search on, until it next saves a card. To have it stricter, or
+looser, ask your agent: "be stricter when you look things up".
+
 - **Guided mode (the default).** The memory server refuses a change to the settings that shape how
   memory fades and folds unless your agent says you asked for it, and your agent is told to say
   so only when you did.
@@ -151,7 +161,8 @@ Memory has about twenty settings, such as how much stays to hand and how strict 
   `SIGNAL_MEMORY_LOCK` environment variable before you start Claude Code, for example
   `SIGNAL_MEMORY_LOCK=hot_cap=80,relevance_floor` (or `all`). A locked setting takes the value
   written there (kept inside that setting's own limits), or its built-in default, and ignores the
-  settings file. Your agent's role
+  settings file. A built-in default can change from one version to the next, as recall's
+  strictness did in 0.1.8: write the value in the lock to hold it. Your agent's role
   (`importance_policy`) can be locked against changes too, but it is still read from that file.
 
 These are guard rails for a helpful agent, not a security boundary: your agent can read and edit

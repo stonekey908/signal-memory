@@ -205,7 +205,8 @@ WHEN THE USER SAYS SOMETHING WORTH REMEMBERING:
   by re-storing with "supersedes":[that id]; leave a 'same topic' one alone unless the value changed. Very-high-confidence matches are linked FOR you and reported as
   "auto_superseded" — no action needed. This keeps ONE living card per fact (a readable, current wiki).
 - EVERY SAVE IS ALSO A READ. The store_signals reply may include "related": the titles of up to three
-  cards ALREADY in memory on the same subject as what you just stored. Read one with get([id]) before
+  cards ALREADY in memory on the same subject as what you just stored (one marked "archived" was
+  folded into a summary and is still the current card until something replaces it). Read one with get([id]) before
   you rely on your new card — it may say something different. If yours REPLACES it, store yours again
   with "supersedes":[that id]: that links the two and does not make a second copy. The titles are not
   a recall and do not count as one. An "imbalance" note NAMES the cards you have not read this
@@ -262,8 +263,11 @@ CONTEXT CARD + ID CARD (any agent — solo or swarm):
 WHEN YOU NEED TO RECALL:
 - Call recall(query). That's the whole thing: it returns the most relevant cards WITH their content
   (raise 'limit' for more). If 'more' is true, 'more_count' further cards cleared the bar and a
-  bigger limit returns them; if the answer isn't there, call drill(summary_id) on one of the
-  returned 'summaries' to reach archived history.
+  bigger limit returns them. Cards folded into a summary are searched too: one that matches
+  stands where its relevance puts it, marked 'archived', with the summary it sits behind under
+  'in_summary'. That summary is listed under 'summaries' with how many cards it holds (the first
+  three also with what they say); drill(its id) lists the rest of them. No summary listed means
+  no folded card is in the reply.
 - Cards come back WHOLE, and so does every standing rule in before_you_start. Only when one reply
   cannot hold them all does text give way, the least relevant first, and each card not sent whole
   is listed under 'shortened' with how much of it is missing. Read it whole with get([id]) before
@@ -326,3 +330,121 @@ WHEN THE USER WANTS TO SEE OR FORGET MEMORY:
   without the delete/supersede sledgehammer. Reversible: re-store with "pinned": true to pin again."""
 
 OPERATING_MANUAL = _PROTOCOL + _DETAIL
+
+
+# --- what guidance() says that is the same for every memory ---------------------------------------
+
+FIRST_RUN_APPROACH = {
+    "do": "infer -> apply -> tell -> offer to adjust",
+    "detail": ("Work out a sensible setup from what you can see — the project, the tools in use, what "
+               "the user asked you to do — apply it, then tell the user in ONE line what you chose and "
+               "that they can change any of it. That is the default. Ask a question only when you "
+               "genuinely cannot infer the answer; first_run_questions are the menu of choices, not a "
+               "script to read out. Field report: the questions were 'a lot for someone who just wants "
+               "to start', and inferring-then-telling felt like the right default."),
+}
+
+
+def first_run_questions() -> list:
+    """The setup conversation, written for the SERVER to supply rather than the agent to invent.
+
+    The dials that change how memory FEELS are invisible: a user never learns they exist, so
+    everyone silently inherits defaults that may be wrong for their work. Worse, an agent asked
+    to "set memory up" has to guess both the questions and the trade-offs, and will phrase them
+    in variable names. So each entry carries the question in plain English, why it matters, the
+    options with the exact configure() call each implies, and what happens if they do not care.
+
+    Deliberately short and skippable — and, since the field report that they were "a lot for
+    someone who just wants to start", a MENU rather than a script: the agent infers what it can,
+    applies it, tells the user in a line, and asks only what it cannot infer (see
+    FIRST_RUN_APPROACH). Only surfaced while the scope is unconfigured (see guidance()).
+    """
+    return [
+        {"ask": "What do you want me to prioritise remembering for you?",
+         "why": "decides what gets ranked and kept first, and what fades — pinning stays an "
+                "explicit choice",
+         "options": ["name the work — 'you're my coding assistant, prioritise deploy commands "
+                     "and tool choices'"],
+         "sets": 'configure(importance_policy={"persona": ..., "boost_keywords": [...]})',
+         "if_they_dont_care": "infer it from what they are working on, and say what you chose"},
+
+        {"ask": "How quickly should things you stop referring to fade?",
+         "why": "unused detail fades so the useful stuff stays sharp; pinned items never fade. "
+                "Fading is counted in newer cards, not in days: a card loses half its weight "
+                "once this many newer cards have been saved after it",
+         "options": ["'fade fast' — half the weight after 45 newer cards",
+                     "'as it comes' — after 150 newer cards (current default)",
+                     "'keep everything' — after 1,000 newer cards, which is close to never"],
+         "sets": "configure(decay_half_life=45|150|1000, user_requested=true)",
+         "if_they_dont_care": "leave it at 150"},
+
+        {"ask": "How much should stay instantly to hand before I start folding older notes "
+                "into summaries?",
+         "why": "bigger keeps more detail immediately available; smaller keeps recall tight "
+                "and cheap. Nothing is ever lost either way — folded notes stay searchable",
+         "options": ["'keep it tight'", "'as it comes' (current default)", "'remember more'"],
+         "sets": "configure(hot_cap=30|60|120, user_requested=true)",
+         "if_they_dont_care": "leave it at 60"},
+
+        {"ask": "Do you want to decide these settings yourself, or shall I manage them as I "
+                "go and adjust when something is not working?",
+         "why": "BOTH are fine. 'Guided' (the current default) keeps memory predictable and "
+                "leaves changes to you — I still ask when I think something should change. "
+                "'Auto' means I retune decay, capacity and ranking on an ongoing basis from "
+                "what I see actually helping, without stopping to ask. Pick auto if you would "
+                "rather not think about it; you can switch back any time by saying so",
+         "options": ["'I'll decide' — autonomy stays guided",
+                     "'you manage it' — autonomy auto, I tune it continuously"],
+         "sets": 'configure(autonomy="guided"|"auto")',
+         "if_they_dont_care": "stay guided, and tell them auto is available whenever they want it"},
+
+        {"ask": "Any standing rules or preferences I should treat as permanent?",
+         "why": "pinned cards never fade or get folded away — this is how 'always use X' sticks",
+         "options": ["anything they always want done a certain way"],
+         "sets": 'store_signals([{..., "pinned": true}])',
+         "if_they_dont_care": "skip it; pin them as they come up"},
+    ]
+
+
+def you_should_always() -> list:
+    """What an agent should do and when: the part of ``guidance().you_should`` that is the same
+    for every memory. Whatever is outstanding for THIS memory is put in front of it there."""
+    return [
+        {"when": "you pick up a task, ticket or question — before you plan anything",
+         "do": 'before_you_start("<what you are about to do>")',
+         "why": "returns the standing rules AND what memory holds for this task in one call, "
+                "without you having to invent a search query"},
+        {"when": "a store result shows 'imbalance' (stores with no recalls)",
+         "do": "recall(...) before your next answer",
+         "why": "writing without reading is the same as having no memory at all"},
+        {"when": "recall returns matched:false",
+         "do": "say you don't have it, then store the answer once you learn it",
+         "why": "the cards shown are only the closest — answering from them is how an agent "
+                "learns to distrust its own memory"},
+        {"when": "before choosing an approach, tool, library or command", "do": "recall(query)",
+         "why": "the choice may already be decided and stored"},
+        {"when": "before asserting what the user wants, prefers or uses", "do": "recall(query)",
+         "why": "going only on the live chat is how a stored preference gets contradicted"},
+        {"when": "before repeating or acting on a past decision", "do": "recall(query)",
+         "why": "decisions come back flagged when they may have gone stale"},
+        {"when": "starting work in a scope you have worked in before",
+         "do": 'recall("standing decisions rules preferences"), list(pinned=true) for the '
+               "standing staples, and context_cards(agent=<you>) for what you were last on",
+         "why": "orient on the standing decisions and your own last focus before the first real "
+                "answer, instead of rediscovering them mid-task"},
+        {"when": "the user states a durable fact, decision, command or preference",
+         "do": "store_signals([...]) with volatility set", "why": "this is the write half"},
+        {"when": "a stored value changed", "do": 'store the new fact with "supersedes":[old_id]',
+         "why": "keeps one living card per fact; the old one is kept as [older]"},
+        {"when": "you acted on a remembered how-to",
+         "do": 'procedure_outcome(ids, "worked"|"failed")',
+         "why": "how a procedure earns or loses trust — otherwise stale steps keep being served"},
+        {"when": "store_signals returns please_summarise", "do": "store_summary(text, source_ids)",
+         "why": "ignoring it grows the hot tier and makes every later recall more expensive"},
+        {"when": "you set memory up, recall from it, or save to it",
+         "do": "tell the user in ONE short line — stats()['summary'] is written for this",
+         "why": "they cannot see your tool calls, so silence looks identical to memory not "
+                "working; this is how 'my agents aren't using it' went unnoticed"},
+        {"when": "scoping a task, or onboarding", "do": "knowledge_gaps()",
+         "why": "retrieval can never find a fact nobody gave you"},
+    ]

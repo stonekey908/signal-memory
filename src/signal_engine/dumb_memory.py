@@ -33,6 +33,8 @@ from signal_engine.words import (_BAR_FILLER, _NEGATIONS, _ORDER_WORDS, _PADDING
                                  _jaccard, _orphan_entities, _stem, _tokens, _words)
 from signal_engine.signal import Signal, behavioural_signal, fact_signal
 from signal_engine.operating_manual import OPERATING_MANUAL  # noqa: F401  (re-exported)
+from signal_engine.operating_manual import (FIRST_RUN_APPROACH as _FIRST_RUN_APPROACH, first_run_questions,
+                                            you_should_always)
 
 _SUMMARY_TITLE = "[summary]"
 _CONTEXT_TITLE = "[context]"   # a per-agent swarm profile card (who I am / focus / priorities)
@@ -44,7 +46,8 @@ _RECALL_MAX = 15              # auto-widen ceiling: never make an agent ask twic
 _IMBALANCE_AFTER = 3          # consecutive stores with no recall before the result says so —
                               # and ONLY if there are cards the agent has not seen this session
 _ALREADY_NAMED = 5            # store reply: how many already-stored cards a "stored: 0" names
-_RECALL_ARCHIVE_ROOM = 3      # recall(): places kept for the best archived matches when active ones fill the reply
+_RECALL_ARCHIVE_ROOM = 3      # recall(): places kept for the folded cards most about the question when more passed than fit
+_SUMMARY_SHOWN = 400          # recall(): characters of a summary's own words shown where it leads to a folded card
 _UNLABELLED_NAMED = 20        # unlabelled cards a save reply names; list(unlabelled=true) has the rest
 _NEXT_BEST = 20               # cards after the best that keep their text until every card past them is counted
 _IDS_ECHOED = 500             # ids get() names back as not sent; _UNKNOWN_ECHOED as not known
@@ -79,20 +82,29 @@ _LONG_CARD_WORDS = 150        # A card over this is named in the save reply as o
                               # card cheaper to send or possible to replace one point at a time
 _PIN_SATURATION_MIN = 8       # warn about pins only once there are enough cards for it to matter
 _PIN_SATURATION_RATIO = 0.5   # ...and at least this share of current cards is pinned
-_IMPORT_DEFAULT_SECTIONS = ("gotcha", "rule", "convention", "decision", "command", "build", "test",
-                            "setup", "how to", "how-to", "learned", "tooling", "git", "quality",
-                            "process", "workflow", "known issue", "way of working", "ways of working")
-_IMPORT_MAX_BYTES = 1_000_000  # import_notes(): refuse anything bigger than a big instruction file
-_IMPORT_MIN_CHARS = 40         # ...and skip list items too short to be a rule
-_IMPORT_PREVIEW = 8            # titles shown back so the agent can sanity-check before applying
 _CLOSEST_K = 3                # when NOTHING is relevant, show only a few, clearly labelled closest
+# THE PASS MARK for meaning a memory starts with: 0.45 until 0.1.8, 0.35 since. Measured on
+# three made-up projects whose cards and questions were written from a brief, not from this
+# code (258 questions with an answer in memory, 42 off-topic or chat lines): the right card
+# came back for 212 at 0.45 and 231 at 0.35, an off-topic or chat line got a card twice at
+# either mark, and a reply that answers held 6.5 cards where it had held 4.0. By meaning alone the closest card to an
+# off-topic line scored 0.29 at most and to a chat line 0.36, while the card that answers a
+# question put in other words scored 0.39 at the middle. On the older labelled set (61 reworded
+# questions, 45 off-topic or chat lines) 47 were answered where 39 had been, and none of the 45.
+# The marks worked out from it move with it, as they always have: a shared word backed by
+# meaning at two thirds of it, the clear winner at three quarters. ONE DOES NOT: a single
+# sentence of a long card still has to score 0.55 (``_SENTENCE_MARK_MIN``). At 0.45 a sentence
+# answered four off-topic lines of 45 on a store of 170 long cards, where the whole build at
+# 0.45 answered one; held at 0.55 it answered one again.
+_RELEVANCE_FLOOR = 0.35
+_RELEVANCE_FLOOR_BEFORE = 0.45
 # The relevance BAR (see DumbMemory._relevance). Field report, 2026-09-29: "it returns about a
 # quarter of the store for any question and always says it matched" — 7 to 15 cards of ~50, about
 # half on topic. Cause, measured on two real stores: a card passed for MENTIONING one query word
 # anywhere in its body ("run" appears somewhere in 8 of 22 cards). These set what counts instead.
 _BAR_BODY_WEIGHT = 0.5        # a query word only in a card's BODY is a mention: half a topical match
 _BAR_SUPPORT_SHARE = 2 / 3    # weak word evidence must be backed by meaning >= this share of
-                              # relevance_floor (0.45 -> 0.30) whenever the embedder is live
+                              # relevance_floor (0.35 -> 0.23) whenever the embedder is live
 _BAR_STANDOUT_SHARE = 0.75    # A card that is clearly the BEST match by meaning passes a little under
 _BAR_STANDOUT_GAP = 0.10      # the floor: at this share of it or more, and ahead of every other current
 _BAR_STANDOUT_MIN_CARDS = 5   # card by this much. Measured on three labelled stores (106 cards, 91
@@ -127,7 +139,9 @@ _MEANING_LONG_WORDS = 120     # the embedding model reads a limited length of te
 #   * the sentence must score ``_SENTENCE_MARGIN`` over the pass mark. There are many more
 #     sentences than cards, so more of them pass by accident. At the pass mark itself 128
 #     answers were found, 27 wrong cards handed over and 5 off-topic lines answered; at 0.10
-#     over it, 86, 4 and none.
+#     over it, 86, 4 and none. The pass mark was 0.45 then, so that is a sentence at 0.55, and
+#     that is where a sentence's mark stays now that the pass mark starts lower
+#     (``_SENTENCE_MARK_MIN``); a higher pass mark still takes it up, 0.10 over itself.
 #   * only the ``_SENTENCE_LOOK`` closest long cards are read, and ``_SENTENCE_BUDGET`` sentences
 #     in a session. Measured on one store of 164 long cards: the closest five within that
 #     allowance found 15 answers of 61, the closest ten with no allowance 16, every long card
@@ -141,7 +155,8 @@ _MEANING_LONG_WORDS = 120     # the embedding model reads a limited length of te
 #   * a sentence is read without the card's title in front: with it, a weak sentence under a
 #     title that suits the question passed.
 _SENTENCE_ROOM = 1            # recall(): cards handed over on the strength of one sentence
-_SENTENCE_MARGIN = 0.10       # ...which has to clear the pass mark by this much
+_SENTENCE_MARGIN = 0.10       # ...which has to clear the pass mark by this much,
+_SENTENCE_MARK_MIN = _RELEVANCE_FLOOR_BEFORE + _SENTENCE_MARGIN    # ...and 0.55, whatever the pass mark is
 _SENTENCE_LOOK = 5            # ...among this many of the closest long cards
 _SENTENCE_BUDGET = 2000       # sentences read in one session; after that, only the cards already read
 _SENTENCE_CARD_WORDS = 40     # ...a long card being one of more than this many words
@@ -224,6 +239,10 @@ _PIN_THRESHOLD_MAX = 5.0
 # (found by review, 2026-12-26). Measured on three labelled stores, 102 cards and 45 off-topic or
 # chat lines: none of the 45 got a card at 0.30, five did at 0.25, 28 at 0.15 and all 45 at 0.05.
 _RELEVANCE_FLOOR_MIN = 0.30
+# Every dial is written to the settings file whenever one is set, so a file written before 0.1.8
+# holds 0.45 whether anybody chose it or not. A file says which defaults it was written under
+# (``_defaults``), and one that does not is read as holding the old default where it holds 0.45.
+_SETTINGS_DEFAULTS = 2
 # Dials that act only while matching by meaning is on. Without a working embedder the bar goes by
 # words alone, so setting one of these changes nothing, and the reply has to say so.
 _NEEDS_MEANING = ("relevance_floor", "wiki_link_sim", "wiki_surface_sim")
@@ -401,22 +420,13 @@ def _snip(text: str, limit: int = _EXCERPT) -> str:
     return text[:cut].rstrip() + "…"
 
 
+_FOLDED_SEARCHED = ("Cards folded into summaries were searched as well (candidates(query) lists "
+                    "the summaries; drill(id) opens one).")
 _SHORTENED_NOTE = ("{n} of these are SHORTENED to keep this reply a safe size: they are listed under "
                    "'shortened' with how much of each is missing. get([id]) returns a card whole — "
                    "read it that way before you rely on a shortened one. ")
 _NOT_SENT = ('[not sent: this reply is at its size limit. get(["{id}"]) returns this card whole. '
              'Read it before you rely on it.]')
-
-
-_FIRST_RUN_APPROACH = {
-    "do": "infer -> apply -> tell -> offer to adjust",
-    "detail": ("Work out a sensible setup from what you can see — the project, the tools in use, what "
-               "the user asked you to do — apply it, then tell the user in ONE line what you chose and "
-               "that they can change any of it. That is the default. Ask a question only when you "
-               "genuinely cannot infer the answer; first_run_questions are the menu of choices, not a "
-               "script to read out. Field report: the questions were 'a lot for someone who just wants "
-               "to start', and inferring-then-telling felt like the right default."),
-}
 
 
 def _manifest(s: Signal) -> dict:
@@ -544,7 +554,7 @@ class DumbMemory:
                  wiki_surface_sim: float = 0.75, wiki_tok_overlap: float = 0.2,
                  wiki_surface_floor: float = 0.35, wiki_surface_overlap: float = 0.5,
                  trust_weight: float = 0.4, retire_after_failures: int = 3,
-                 relevance_floor: float = 0.45, relevance_coverage: float = 0.3,
+                 relevance_floor: float = _RELEVANCE_FLOOR, relevance_coverage: float = 0.3,
                  fold_min_age_hours: Optional[float] = None):
         self.store = store or KeywordStore()
         # please_summarise never folds a card younger than this (a lifecycle dial: locked in
@@ -590,6 +600,9 @@ class DumbMemory:
         self._held = {}           # {(card id, state): bytes} for the reply being sized
         self._settings_aside = None   # {"copy", "why"} when the settings file could not be read
         self._file_adjusted = {}  # dials whose value in the settings file was out of range
+        self._default_moved = {}  # dials a settings file held at an old default (see _take_config)
+        self._default_told = False     # ...guidance has said so in this session
+        self._default_settled = False  # ...and the settings file has been brought under them since
         self._emb_cache = {}   # signal_id -> vector (lazy; local embed is ~5ms/card on an M2)
         self._piece_cache = {}  # signal_id -> [(sentence, vector)] (see _SENTENCE_ROOM); made at the
                                 # first recall that needs them, never at a save
@@ -1084,6 +1097,7 @@ class DumbMemory:
             # 11,500 chars every time). The text is one get(source_ids) away, read only when
             # summarising — not carried on a save reply that is mostly about something else.
             result["please_summarise"] = self._fold_request(batch)
+        self._settle_defaults()
         return result
 
     def _fold_request(self, batch) -> dict:
@@ -1136,12 +1150,20 @@ class DumbMemory:
         [{"id", "title"}], best first. Judged by the relevance bar on each new card's title and
         keywords. It does not touch usage, the read counters or the imbalance count — a title in a
         save reply is not a read. Skipped for a batch over ``_RELATED_BATCH_MAX`` (a bulk import
-        would rank the whole store once per card to report nothing anyone reads)."""
+        would rank the whole store once per card to report nothing anyone reads).
+
+        Cards FOLDED into a summary are looked at as well (0.1.8), each marked ``archived``. This
+        list is how a save points at the card a changed fact replaces, and it used to look at the
+        cards to hand only. Measured on three made-up projects with 35 changed facts: a save
+        pointed at the old card 27 times of 27 while it was to hand and, in keyword search, not
+        once of 8 after it had been folded. Unpointed, the old card stays current, and recall
+        hands the old value over beside the new one with nothing to tell them apart."""
         if not kept or len(kept) > _RELATED_BATCH_MAX:
             return []
         skip = {s.signal_id for s in kept} | set(exclude_ids or ())
-        pool = [x for x in self._hot()
-                if getattr(x, "is_current", True) and x.signal_id not in skip]
+        pool = [x for x in self.store.all_signals()
+                if x.is_current and not x.retired and x.signal_id not in skip
+                and x.title not in (_SUMMARY_TITLE, _CONTEXT_TITLE)]
         if not pool:
             return []
         found = {}
@@ -1155,7 +1177,8 @@ class DumbMemory:
                 if pos < found.get(x.signal_id, (pos + 1, None))[0]:
                     found[x.signal_id] = (pos, x)
         best = sorted(found.values(), key=lambda t: t[0])[:_RELATED_MAX]
-        return [{"id": x.signal_id, "title": x.title} for _, x in best]
+        return [{"id": x.signal_id, "title": x.title, **({"archived": True} if x.archived else {})}
+                for _, x in best]
 
     def standing_rule_titles(self) -> dict:
         """The pinned rules for this scope as TITLES — what the first reply of a session carries,
@@ -1710,6 +1733,19 @@ class DumbMemory:
                          "recall reaches them through the summary. 'active_now' is what recall "
                          "searches directly.")}
 
+    @staticmethod
+    def _index_entry(s: Signal, here, words: bool = True) -> dict:
+        """A summary as the entry that leads into the cards folded behind it: how many cards it
+        holds, which cards of this reply they are and, with ``words``, what it says (an excerpt
+        when it is long). ``drill(id)`` lists them all."""
+        entry = {"id": s.signal_id, "holds": len(s.source_ids or []), "in_this_reply": list(here)}
+        if words:
+            text = _snip((s.content or "").strip(), _SUMMARY_SHOWN)
+            if len(text) > _SUMMARY_SHOWN + 1:      # nowhere to end it (one unbroken run, a long code span):
+                text = text[:_SUMMARY_SHOWN] + "…"  # an index entry is short whatever the summary holds
+            entry["text"] = text
+        return entry
+
     def _summary_manifest(self, s: Signal) -> dict:
         """A summary's manifest with its keywords trimmed to the ``_SUMMARY_KEYWORDS_SHOWN`` most
         shared across the cards behind it. The stored card keeps every keyword for search."""
@@ -1809,7 +1845,7 @@ class DumbMemory:
             e = self._ent_cache[s.signal_id] = _entities(self._embed_text(s))
         return e
 
-    def _rank(self, query, signals):
+    def _rank(self, query, signals, newest_among=None):
         """Rank ``signals`` by the HYBRID score, all to ``query``:
             cosine (meaning) + lex_weight * IDF-keyword (lexical) + entity_weight * entity overlap
         and, for 'latest/most recent' questions only, + recency_weight * how new the card is. Cosine
@@ -1820,7 +1856,15 @@ class DumbMemory:
         simply 0 and the lexical + entity + recency terms rank on their own — degraded, but still a
         ranking. (It used to be gated on the embedder, so an install without one got NO ranking at all:
         candidates() handed back every card in insertion order, which puts the oldest card first and
-        the answer last. With a working embedder the score is byte-identical to before.)"""
+        the answer last. With a working embedder the score is byte-identical to before.)
+
+        ``newest_among``: the cards "how new" is measured across, when that is not every card
+        being ranked. Recall ranks folded cards with the cards to hand (0.1.8), and "how new" is
+        still measured across the cards to hand, as it was when they were ranked alone: across
+        a whole memory, where 150 cards may lie between the first card on a subject and the
+        last two, those two were a hundredth of the weight apart and "what is the latest on X"
+        put the older one first (review, 2026-12-28). A folded card older than every card to
+        hand counts as the oldest of them."""
         qv = None
         if self.embedder and not self._embed_failed:
             self._ensure_emb(signals)
@@ -1831,7 +1875,7 @@ class DumbMemory:
         q_ent = _entities(query) if self.entity_weight else set()
         recency = bool(self.recency_weight) and wants_recency(query)
         if recency:
-            idxs = [self._seq_index(s) for s in signals]
+            idxs = [self._seq_index(s) for s in (newest_among or signals)]
             lo, span = min(idxs), (max(idxs) - min(idxs)) or 1
 
         def score(s):
@@ -1847,7 +1891,7 @@ class DumbMemory:
                 if cent:
                     total += self.entity_weight * (len(q_ent & cent) / len(q_ent))
             if recency:
-                total += self.recency_weight * ((self._seq_index(s) - lo) / span)
+                total += self.recency_weight * min(1.0, max(0.0, (self._seq_index(s) - lo) / span))
             if not getattr(s, "is_current", True):
                 total -= 0.15          # a superseded [older] card ranks BELOW the current value it
                                        # was replaced by — so "what is X now" doesn't return the stale
@@ -1914,10 +1958,11 @@ class DumbMemory:
         matched 9 of 18 -> 1 of 18."""
         if not query or not signals:
             return {}
-        qv = None
         if self.embedder and not self._embed_failed:
             self._ensure_emb(signals)
             qv = self._question_vector(query)
+        else:
+            qv = None
         units = _bar_words(query) | _orphan_entities(query)
         hot = self._hot()
         common = set()
@@ -2335,8 +2380,8 @@ class DumbMemory:
     def _recall_plan(self, query: str, limit: int, elsewhere=frozenset()):
         """Choose the cards ``recall`` answers with. Returns (render, protected, others, also):
         ``render(state)`` builds the reply (see ``_fit``); ``protected`` are the cards that lose
-        their text last (the best three to hand and the best archived match), ``others`` the
-        rest, best first. A card in ``elsewhere`` is shown on the same reply by the caller (a
+        their text last (the best three, to hand or folded), ``others`` the rest, best first. A
+        card in ``elsewhere`` is shown on the same reply by the caller (a
         standing rule in the briefing), so it is left out here; ``also`` holds the ids of those
         that cleared the bar, for the caller to mark where it shows them (each with the sentence
         it was found by, when that is how it was found)."""
@@ -2364,28 +2409,44 @@ class DumbMemory:
         relevant = [x for x in relevant if x.signal_id not in elsewhere]
         # ARCHIVED cards are kept for exactly this. Field report 2026-10-02: a summary folded
         # fresh gotchas away and recall then answered "nothing stored" about something that was
-        # stored. They are judged by the same bar and come AFTER every active card that cleared it.
-        from_archive, found = set(), []
+        # stored. They are judged by the same bar, and since 0.1.8 they stand in ONE ORDER with
+        # the cards to hand. Until then a folded card came after every card to hand that cleared
+        # the bar, however well it matched. Measured on questions written from a brief, not from
+        # this code (three projects, 258 with an answer in memory, about half the cards folded): the
+        # right card stood first in the reply 146 times that way, 198 times in one order by the
+        # ranker, and 161 times by the bar's own evidence (title and keyword words, then
+        # meaning), which is how folded cards were ordered among themselves.
+        #
+        # WHAT ONE ORDER COSTS, AND WHY NOTHING IS DONE ABOUT IT. A changed fact whose old card
+        # was never marked as replaced is two current cards. While folded cards came last, the
+        # new one (to hand) stood ahead of the old one (folded) whatever each scored; in one
+        # order the old one stands first several times as often. A rule that listed the later
+        # card first was built in three forms, and each form moved cards that were not older
+        # versions. Then a reader was tested, which should have come first: shown the old card
+        # first and unmarked, it still gave the new value every time, because every card says
+        # when it was written. So the order is the ranker's and nothing else. A save now
+        # points at the folded card a change replaces (``_related``), which is where an old
+        # value gets its mark.
+        from_archive, arel = set(), {}
+        archived = [x for x in self.store.all_signals()
+                    if x.archived and x.is_current and not getattr(x, "retired", False)
+                    and x.title not in (_SUMMARY_TITLE, _CONTEXT_TITLE)]
         if query:
-            archived = [x for x in self.store.all_signals()
-                        if x.archived and x.is_current and not getattr(x, "retired", False)
-                        and x.title not in (_SUMMARY_TITLE, _CONTEXT_TITLE)]
-            if archived:
-                arel = self._relevance(query, archived)
-                # Ordered by the bar's own evidence (title/keyword words, then meaning), not by the
-                # hot-tier ranker: a long body that mentions the words should not outrank the card
-                # whose title IS the question (measured: the exact Playwright card came third).
-                found = sorted((x for x in archived if arel.get(x.signal_id, {}).get("relevant")),
-                               key=lambda x: (-arel[x.signal_id]["about"], -arel[x.signal_id]["cos"]))
+            arel = self._relevance(query, archived) if archived else {}
+            found = [x for x in archived if arel.get(x.signal_id, {}).get("relevant")]
+            if found:
                 from_archive = {x.signal_id for x in found}
-                relevant = relevant + found
+                ranked = self._rank(query, all_hot + found, newest_among=all_hot)
+                passed = {x.signal_id for x in relevant} | from_archive
+                place = {x.signal_id: i for i, x in enumerate(ranked)}
+                relevant = [x for x in ranked if x.signal_id in passed]
         rules = set()
         if _is_standing_query(query):
             pins = [x for x in all_hot if self.is_pinned(x) and x.is_current]
             if pins:                                    # the rules ARE the answer; nothing else
                 rules = {x.signal_id for x in pins}
                 also = {x.signal_id: None for x in pins if x.signal_id in elsewhere}
-                relevant, from_archive, found = [x for x in pins if x.signal_id not in elsewhere], set(), []
+                relevant, from_archive = [x for x in pins if x.signal_id not in elsewhere], set()
         # A SECOND LOOK, a sentence at a time (see ``_SENTENCE_ROOM``). Only when nothing passed:
         # the reply would otherwise be "nothing stored is about this".
         by_sentence = {}                                # card id -> (score, the sentence)
@@ -2400,7 +2461,7 @@ class DumbMemory:
             self._ensure_pieces(rest)
             scored = sorted(((self._best_sentence(qv, x), x) for x in rest), key=lambda t: -t[0][0])
             for (score, sentence), x in scored:
-                if score < self.relevance_floor + _SENTENCE_MARGIN:
+                if score < max(self.relevance_floor + _SENTENCE_MARGIN, _SENTENCE_MARK_MIN):
                     break
                 if x.signal_id in elsewhere:
                     also[x.signal_id] = sentence        # a rule: the caller marks it where it stands
@@ -2414,21 +2475,27 @@ class DumbMemory:
             room = max(limit, min(len(relevant), _RECALL_MAX))
             # When more cleared the bar than fit, the BEST stay, shown in the order asked for. A
             # "what order" question is shown oldest first, and the plain cut then kept the fifteen
-            # oldest and dropped the newest, however good (found by review, 2026-12-26).
-            active = [x for x in relevant if x.signal_id not in from_archive]
-            best = {x.signal_id for x in sorted(active, key=by_place)[:room]}
-            picked = [x for x in active if x.signal_id in best]
-            picked += [x for x in relevant if x.signal_id in from_archive][:room - len(picked)]
+            # oldest and dropped the newest, however good (found by review, 2026-12-26). A folded
+            # card takes its place among the best like any other. Places were kept for folded
+            # cards while they came last (a question that fifteen cards to hand matched returned
+            # none of them, however exact); in one order the folded card whose title is the
+            # question is not among the ones that give way.
+            best = {x.signal_id for x in sorted(relevant, key=by_place)[:room]}
             if from_archive and len(relevant) > room:
-                # A card is folded away on the promise that it can be found again. Archived matches
-                # come last, so a question that many active cards match used to cut every one of
-                # them, however exact (found by a run with 26 near-identical active cards: the
-                # archived card whose title WAS the question never came back). The best few keep
-                # a place; the cards that give way are the weakest active matches.
-                kept = found[:min(_RECALL_ARCHIVE_ROOM, room)]
-                best = {x.signal_id for x in sorted(active, key=by_place)[:room - len(kept)]}
-                picked = [x for x in active if x.signal_id in best] + kept
-                picked += [x for x in found[len(kept):]][:room - len(picked)]
+                # ...with one promise kept from 0.1.6: a card is folded away on the promise that it
+                # can be found again, so when more passed than fit, the folded cards that are most
+                # ABOUT the question (its words in their title and keywords, then meaning) keep a
+                # place. The ranker counts every mention, and eighteen cards to hand that mention
+                # the words outrank the folded card whose title they are (review, 2026-12-28).
+                kept = sorted((x for x in relevant if x.signal_id in from_archive),
+                              key=lambda x: (-arel[x.signal_id]["about"], -arel[x.signal_id]["cos"]))
+                kept = {x.signal_id for x in kept[:min(_RECALL_ARCHIVE_ROOM, room)]}
+                short = kept - best
+                if short:
+                    gives_way = [x.signal_id for x in sorted(relevant, key=by_place, reverse=True)
+                                 if x.signal_id in best and x.signal_id not in kept][:len(short)]
+                    best = (best - set(gives_way)) | short
+            picked = [x for x in relevant if x.signal_id in best]
             cut = len(relevant) - len(picked)
             picked += rescued                           # found by one sentence: nothing else passed
             if ordered:
@@ -2437,39 +2504,65 @@ class DumbMemory:
                 picked = self._in_time_order(picked)
         else:
             # The closest BY SCORE. For a "what order" question ``hot`` is oldest first, and these
-            # used to be the three oldest cards under the words "closest" (found by review).
-            picked = ranked[:min(limit, _CLOSEST_K)] if limit else []
+            # used to be the three oldest cards under the words "closest" (found by review). A
+            # folded card can be among them like any other (0.1.8): the card a question is about
+            # may have been folded and fall just short of the bar, and its title among the
+            # closest is then the one way left to reach it.
+            closest = (self._rank(query, all_hot + archived, newest_among=all_hot)
+                       if archived and query else ranked)
+            picked = closest[:min(limit, _CLOSEST_K)] if limit else []
             if ordered:                                 # ...and, for such a question, shown in the order they happened
                 picked = self._in_time_order(picked)
             cut = 0
         self._touch(picked)                             # retrieval boosts importance (usage)
 
-        # Which lose their text last, if the reply is too big: the best three to hand and the
-        # best archived match. That one is here because its title or keywords are the question,
-        # and it used to be the first shortened, behind every weaker card to hand (review).
-        picked_ids = {x.signal_id for x in picked}
-        to_hand = sorted((x for x in picked if x.signal_id not in from_archive), key=by_place)
-        folded = [x for x in found if x.signal_id in picked_ids]
-        protected = to_hand[:_FULL_TEXT_TOP] + folded[:1]
-        others = to_hand[_FULL_TEXT_TOP:] + folded[1:]
+        # Which lose their text last, if the reply is too big: the best three, folded or to hand.
+        best_first = sorted(picked, key=by_place)
+        protected, others = best_first[:_FULL_TEXT_TOP], best_first[_FULL_TEXT_TOP:]
         if not matched:
             protected, others = [], []                  # a miss carries titles only
 
-        summaries = self._summaries()
-        if query and len(summaries) > _RECALL_SUMMARY_K:
-            summaries = self._rank(query, summaries)[:_RECALL_SUMMARY_K]
-        else:
-            summaries = summaries[-_RECALL_SUMMARY_K:]
-        summary_manifests = [self._summary_manifest(x) for x in summaries]
+        # THE SUMMARY AS THE INDEX (0.1.8). A reply used to carry up to three summaries whatever
+        # was asked, each as a list of keywords and never in its own words: about 200 tokens on
+        # every reply, on a miss too. A summary is now listed when a card folded into it cleared
+        # the bar, as the entry that leads to that card: what the summary says, how many cards
+        # it holds, and which cards of this reply they are. The folded cards themselves are
+        # searched directly, because a summary of ten cards cannot stand for each of them: on
+        # the same questions the summary that held the answer scored the pass mark by meaning 19
+        # times of 98. A browse (no question) still lists the latest summaries.
+        all_summaries = self._summaries()
+        in_summary = {}
+        folded = from_archive | {x.signal_id for x in picked if x.archived}
+        if folded:
+            for s in all_summaries:
+                for sid in (s.source_ids or []):
+                    if sid in folded:
+                        in_summary.setdefault(sid, s)
+        browse = ([] if query else
+                  [self._summary_manifest(x) for x in all_summaries[-_RECALL_SUMMARY_K:]])
         mode, note = self._rank_mode(query), self._embedder_note()
 
         def render(state) -> dict:
-            cards, shortened, left_out = [], [], 0
-            for x in picked:
-                if state.get(x.signal_id) == "left out":
-                    left_out += 1                       # too many for one reply: counted below
-                    continue
+            cards, shortened = [], []
+            listed = [x for x in picked if state.get(x.signal_id) != "left out"]
+            left_out = len(picked) - len(listed)        # too many for one reply: counted below
+            here = {x.signal_id for x in listed}
+            # Every summary a folded card of this reply sits behind, so that each 'in_summary'
+            # finds its entry, in the order of their first card in the reply. The first three
+            # say what they hold, the rest are id and count.
+            entries, seen = [], set()
+            for x in listed:
+                s = in_summary.get(x.signal_id) if matched else None
+                if s is not None and s.signal_id not in seen:
+                    seen.add(s.signal_id)
+                    entries.append(self._index_entry(s, [i for i in (s.source_ids or []) if i in here],
+                                                     words=len(entries) < _RECALL_SUMMARY_K))
+            for x in listed:
                 card = _manifest(x)
+                if x.signal_id in folded:
+                    card["archived"] = True             # folded into a summary; still the original
+                    if x.signal_id in in_summary:
+                        card["in_summary"] = in_summary[x.signal_id].signal_id
                 if not matched:
                     # A miss is TITLES ONLY (field report 2026-10-02: three full cards on a miss
                     # cost ~10,000 chars for an answer of "nothing here"). The text is one get() away.
@@ -2479,8 +2572,6 @@ class DumbMemory:
                 self._fill(card, x, state.get(x.signal_id), shortened)
                 if x.signal_id in rules:
                     card["standing_rule"] = True
-                if x.signal_id in from_archive:
-                    card["archived"] = True             # folded into a summary; still the original
                 if rel.get(x.signal_id, {}).get("stands_out"):
                     card["match"] = ("best match by meaning, a little under the usual bar: "
                                      "check it answers the question before relying on it")
@@ -2490,13 +2581,23 @@ class DumbMemory:
                                      "before relying on it")
                     card["sentence"] = by_sentence[x.signal_id][1]
                 cards.append(card)
-            if not all_hot:
+            # What was looked through: the cards to hand and, for a question, the folded ones.
+            # (It said "of 2" above three titles when one of the closest was folded, and "memory
+            # is empty" over folded cards it was handing over: review, 2026-12-28.)
+            searched = len(all_hot) + (len(archived) if query else 0)
+            if not all_hot and not archived:
                 shown = "memory is empty for this scope"
                 instruction = ("Nothing is stored here yet. Tell the user you have no memory of this "
                                "yet — then store what you learn with store_signals() so the next "
                                "session does.")
+            elif not query and not all_hot:
+                # No question, and every card has been folded: nothing to list, and not "empty".
+                shown = f"no cards to hand: {len(archived)} folded into summaries"
+                instruction = ("Every card of this memory has been folded into a summary. recall(query) "
+                               "searches them all, and drill(summary_id) lists the cards behind one of "
+                               "the summaries below.")
             elif matched:
-                shown = f"{len(cards)} relevant of {len(all_hot)} cards"
+                shown = f"{len(cards)} relevant of {searched} cards"
                 instruction = ("These cards are about your query — use them directly. HEED any 'verify "
                                "before acting' note: that fact may have changed, so hedge and re-check "
                                "rather than asserting it. "
@@ -2508,23 +2609,29 @@ class DumbMemory:
                                + (f"{cut + left_out} more cleared the bar and do not fit in one "
                                   "reply. Ask a narrower question, or page through them with "
                                   "list(contains=..., offset=...). " if left_out else "")
-                               + "If the answer still isn't here, drill(summary_id) on a "
-                               "summary for older archived history.")
+                               + ("A card marked 'archived' was folded into the summary named "
+                                  "under its 'in_summary'; drill(that id) lists the cards folded "
+                                  "with it." if entries else
+                                  "If the answer still isn't here, drill(summary_id) on a "
+                                  "summary for older archived history." if browse else
+                                  # the pinned rules ARE the answer to a question made of standing
+                                  # words, and folded matches are left out of it: nothing to claim
+                                  _FOLDED_SEARCHED if all_summaries and not rules else "")).rstrip()
             else:
                 shown = (f"NO relevant cards for this query — showing the {len(picked)} closest "
-                         f"of {len(all_hot)}")
+                         f"of {searched}")
                 instruction = ("Nothing stored here is about your query. The titles below are only the "
                                "closest by ranking — do NOT treat them as an answer or pad a reply with "
                                "them (get([id]) if one genuinely looks right). Say you don't have it. Then, when you learn the answer, store it "
-                               "with store_signals() so this is not a dead end next time. "
-                               "(drill(summary_id) can still reach archived history.)")
+                               "with store_signals() so this is not a dead end next time."
+                               + (" " + _FOLDED_SEARCHED if all_summaries else ""))
             return {"cards": cards,
                     "matched": matched,
                     "shown": shown,
                     "ranked": mode,
                     **note,
                     **({"shortened": shortened} if shortened else {}),
-                    "summaries": summary_manifests,
+                    "summaries": entries or browse,
                     "more": cut + left_out > 0,
                     **({"more_count": cut + left_out} if cut + left_out else {}),
                     **({"more_do_not_fit": True} if left_out else {}),
@@ -2660,177 +2767,11 @@ class DumbMemory:
                          keep=protected + keep + others)
 
     def import_notes(self, path: str, sections=None, apply: bool = True) -> dict:
-        """One-time import of a markdown notes file into cards, so a fresh scope is useful from the
-        first session. Field report: "an empty memory gave no value in the first session... a
-        one-time import from CLAUDE.md and your learned rules would have made it useful from the
-        start". Host-agnostic: it takes a path; the agent names whatever its host keeps.
-
-        It imports MARKDOWN LIST ITEMS only ("- ", "* " or "1. "). An item runs on over the lines
-        that follow it until a blank line, takes in a short sub-item (a longer one is an item of
-        its own), and keeps a fenced command written inside it. Narrative paragraphs are the
-        project's story for humans and stay in the file — see the memory-vs-instruction-file rule
-        in the manual. Which sections: ``sections`` (case-insensitive substring match on
-        headings), or by default the headings that look like rules (gotchas, rules, conventions,
-        decisions, commands, build/test, setup, learned...). A file with no headings imports all
-        its items. A fenced block outside any item is skipped, and so is an item under
-        ``_IMPORT_MIN_CHARS``; the reply counts both under ``left_out``. (Until 0.1.7 the second
-        line of an item that was not indented, numbered items, short sub-items and fenced
-        commands were all dropped, and nothing said so: found by review, 2026-12-26.)
-
-        Each item becomes ONE fact card: title from its bold lead (or first words), the item text as
-        content (bold markers stripped, backticks KEPT so commands survive), keywords from the heading
-        + 'imported' + the file name, importance 0.6, volatility 'decision' under a decisions heading
-        else 'invariant', NOT pinned (pins are explicit), and the source recorded in the description.
-        Everything goes through store_signals, so the credential guard, salience and dedup all apply;
-        an item whose title is already in the store is skipped. ``apply=False`` previews without
-        writing anything."""
-        import os
-        import re
-        raw_path = str(path or "").strip()
-        p = os.path.expanduser(raw_path)
-        if not raw_path or not os.path.isfile(p):
-            return {"error": f"not a readable file: {raw_path!r}", "imported": 0}
-        if os.path.getsize(p) > _IMPORT_MAX_BYTES:
-            return {"error": f"{raw_path!r} is over {_IMPORT_MAX_BYTES:,} bytes — import one section "
-                             f"(sections=[...]) or a smaller file", "imported": 0}
-        with open(p, encoding="utf-8-sig", errors="replace") as fh:     # a byte-order mark is not a heading's first letter
-            text = fh.read()
-        wanted = [str(w).lower() for w in (sections or []) if str(w).strip()]
-        has_headings = bool(re.search(r"^#{1,6}\s+\S", text, re.M))
-
-        def selected(heading: str) -> bool:
-            h = heading.lower()
-            if wanted:
-                return any(w in h for w in wanted)
-            if not has_headings:
-                return True
-            return any(w in h for w in _IMPORT_DEFAULT_SECTIONS)
-
-        heading, sel = "", (not has_headings)
-        used, skipped, items = [], [], []          # items: (heading, raw item text)
-        cur, cur_indent = None, 0
-        in_code, code_in_item, code = False, False, []
-        left_out = {"too_short": 0, "code_blocks": 0}
-
-        def flush():
-            nonlocal cur
-            if cur is not None:
-                items.append(tuple(cur))
-                cur = None
-
-        gap = False                                # a blank line has been seen since the item's last line
-        for line in text.splitlines():
-            if not in_code and not line.strip():
-                gap = cur is not None
-                continue
-            if gap:
-                # After a blank line an item goes on only with an indented line: its second
-                # paragraph. Anything else ends it (it used to end at the blank line, and the
-                # second paragraph was dropped without a word).
-                gap = False
-                indent = len(line) - len(line.lstrip(" \t"))
-                if not (indent > cur_indent and not re.match(r"^\s*#{1,6}\s", line)):
-                    flush()
-            if line.strip().startswith(("```", "~~~")):
-                if not in_code:
-                    in_code, code_in_item, code = True, cur is not None, []
-                else:
-                    in_code = False
-                    if code_in_item and cur is not None and code:
-                        cur[1] += " `" + "; ".join(code) + "`"      # the command stays with its item
-                    elif sel and code:
-                        left_out["code_blocks"] += 1
-                continue
-            if in_code:
-                if line.strip():
-                    code.append(line.strip())
-                continue
-            m = re.match(r"^(#{1,6})\s+(.*)", line)
-            if m:
-                flush()
-                heading = m.group(2).strip()
-                sel = selected(heading)
-                (used if sel else skipped).append(heading)
-                continue
-            m = re.match(r"^(\s*)(?:[-*+]|\d{1,3}[.)])\s+(.*)", line)
-            if m:
-                indent, body = len(m.group(1).expandtabs(4)), m.group(2).strip()
-                if cur is not None and indent > cur_indent and len(body) < _IMPORT_MIN_CHARS:
-                    cur[1] += " - " + body                 # a short sub-item belongs to its parent
-                    continue
-                flush()
-                if sel:
-                    cur, cur_indent = [heading, body], indent
-                continue
-            if cur is not None and line.strip():
-                cur[1] += " " + line.strip()               # the item runs on until a blank line
-                continue
-            flush()
-        flush()
-
-        base = os.path.basename(p)
-        sigs, found = [], []
-        for head, body in items:
-            # Read by the key guard BEFORE a title is cut from it. A title is the first 80
-            # characters of the item, and half an object ('{"api_key": {"value": "Zq7...')
-            # is not read as one: the title kept the key, whole or in part, while the reply
-            # said "redacted" for the text (review, 2026-12-27). And read AFTER the bold marks
-            # are taken out: "**Password:** ..." is "Password: ..." in the card.
-            plain = re.sub(r"\*\*|__", "", body)
-            plain = re.sub(r"\s+", " ", plain).strip()
-            plain, hit = _redact_secrets(plain)                # the text the card is made from, marks gone
-            found += hit
-            if len(plain) < _IMPORT_MIN_CHARS:
-                left_out["too_short"] += 1
-                continue
-            lead = re.match(r"\*\*(.+?)\*\*", body)
-            title = (_redact_secrets(lead.group(1))[0] if lead else plain).strip().rstrip(".:→- ")[:80]
-            head_words = [w for w in re.findall(r"[a-z][a-z0-9_-]{2,}", head.lower())
-                          if w not in _STOP][:4]
-            sigs.append({"kind": "fact", "title": title, "content": plain,
-                         "keywords": head_words + ["imported", base],
-                         "importance": 0.6,
-                         "volatility": "decision" if "decision" in head.lower() else "invariant",
-                         "basis": "told",                       # a document said so
-                         "description": f"imported from {base} § {head or 'top'}"})
-        # Already present means the same title AND the same text. Two items under one bold lead
-        # ("**Fix:** ...") share a title, and the second used to be reported as present and dropped.
-        same = lambda t: " ".join(t.lower().split())                     # noqa: E731
-        existing = {(same(x.title or ""), same(x.content or "")) for x in self.store.all_signals()}
-        fresh = [x for x in sigs if (same(x["title"]), same(x["content"])) not in existing]
-        already = len(sigs) - len(fresh)
-        result = {"file": base, "apply": bool(apply),
-                  "sections_used": used, "sections_skipped": skipped,
-                  "candidates": len(sigs), "already_present": already, "imported": 0,
-                  "preview": [{"title": x["title"], "section": x["description"].split("§ ", 1)[-1]}
-                              for x in fresh[:_IMPORT_PREVIEW]],
-                  **_guard_note(found)}
-        if any(left_out.values()):
-            result["left_out"] = {k: v for k, v in left_out.items() if v}
-            result["left_out_note"] = (
-                f"Under the sections used, these were not imported and stay in the file: list items "
-                f"under {_IMPORT_MIN_CHARS} characters (too_short) and fenced blocks outside any "
-                "list item (code_blocks). Store one by hand with store_signals if it is a rule.")
-        if not apply or not fresh:
-            result["instruction"] = (
-                f"Preview only — nothing written. {len(fresh)} item(s) would be imported from "
-                f"{base} (sections_used); call again with apply=true, or pass sections=[...] to "
-                f"choose headings." if fresh else
-                f"Nothing to import from {base}: {already} item(s) already present, and no other "
-                f"list items under the selected headings (sections_used / sections_skipped).")
-            return result
-        res = self.store_signals(fresh)
-        result["imported"] = int(res.get("stored", 0))
-        result["deduplicated"] = len(fresh) - result["imported"]
-        for k in ("redacted", "warning", "please_summarise", "possible_supersedes",
-                  "long_cards", "long_cards_more", "long_cards_note"):
-            if k in res:
-                result[k] = res[k]
-        result["instruction"] = (
-            f"Imported {result['imported']} card(s) from {base} as ordinary (unpinned) cards. If some "
-            f"are genuine standing rules, re-store those with pinned:true. Tell the user in ONE line "
-            f"what was imported. Do not import the same file again — re-runs skip what is present.")
-        return result
+        """One-time import of a markdown notes file into cards, so a fresh scope is useful from
+        the first session. LIST ITEMS only, from the headings that look like rules or the
+        ``sections`` named; unpinned; ``apply=False`` previews. The reading is in ``notes.py``."""
+        from signal_engine.notes import import_notes
+        return import_notes(self, path, sections, apply)
 
     def get(self, ids) -> List[str]:
         """The whole text of each card named, in the order asked."""
@@ -3406,66 +3347,6 @@ class DumbMemory:
                 **self._embedder_note(),
                 "cold": self.cold_cards()["count"]}          # old + never-retrieved -> cleanup hint
 
-    def _first_run_questions(self) -> list:
-        """The setup conversation, written for the SERVER to supply rather than the agent to invent.
-
-        The dials that change how memory FEELS are invisible: a user never learns they exist, so
-        everyone silently inherits defaults that may be wrong for their work. Worse, an agent asked
-        to "set memory up" has to guess both the questions and the trade-offs, and will phrase them
-        in variable names. So each entry carries the question in plain English, why it matters, the
-        options with the exact configure() call each implies, and what happens if they do not care.
-
-        Deliberately short and skippable — and, since the field report that they were "a lot for
-        someone who just wants to start", a MENU rather than a script: the agent infers what it can,
-        applies it, tells the user in a line, and asks only what it cannot infer (see
-        _FIRST_RUN_APPROACH). Only surfaced while the scope is unconfigured (see guidance()).
-        """
-        return [
-            {"ask": "What do you want me to prioritise remembering for you?",
-             "why": "decides what gets ranked and kept first, and what fades — pinning stays an "
-                    "explicit choice",
-             "options": ["name the work — 'you're my coding assistant, prioritise deploy commands "
-                         "and tool choices'"],
-             "sets": 'configure(importance_policy={"persona": ..., "boost_keywords": [...]})',
-             "if_they_dont_care": "infer it from what they are working on, and say what you chose"},
-
-            {"ask": "How quickly should things you stop referring to fade?",
-             "why": "unused detail fades so the useful stuff stays sharp; pinned items never fade. "
-                    "Fading is counted in newer cards, not in days: a card loses half its weight "
-                    "once this many newer cards have been saved after it",
-             "options": ["'fade fast' — half the weight after 45 newer cards",
-                         "'as it comes' — after 150 newer cards (current default)",
-                         "'keep everything' — after 1,000 newer cards, which is close to never"],
-             "sets": "configure(decay_half_life=45|150|1000, user_requested=true)",
-             "if_they_dont_care": "leave it at 150"},
-
-            {"ask": "How much should stay instantly to hand before I start folding older notes "
-                    "into summaries?",
-             "why": "bigger keeps more detail immediately available; smaller keeps recall tight "
-                    "and cheap. Nothing is ever lost either way — folded notes stay searchable",
-             "options": ["'keep it tight'", "'as it comes' (current default)", "'remember more'"],
-             "sets": "configure(hot_cap=30|60|120, user_requested=true)",
-             "if_they_dont_care": "leave it at 60"},
-
-            {"ask": "Do you want to decide these settings yourself, or shall I manage them as I "
-                    "go and adjust when something is not working?",
-             "why": "BOTH are fine. 'Guided' (the current default) keeps memory predictable and "
-                    "leaves changes to you — I still ask when I think something should change. "
-                    "'Auto' means I retune decay, capacity and ranking on an ongoing basis from "
-                    "what I see actually helping, without stopping to ask. Pick auto if you would "
-                    "rather not think about it; you can switch back any time by saying so",
-             "options": ["'I'll decide' — autonomy stays guided",
-                         "'you manage it' — autonomy auto, I tune it continuously"],
-             "sets": 'configure(autonomy="guided"|"auto")',
-             "if_they_dont_care": "stay guided, and tell them auto is available whenever they want it"},
-
-            {"ask": "Any standing rules or preferences I should treat as permanent?",
-             "why": "pinned cards never fade or get folded away — this is how 'always use X' sticks",
-             "options": ["anything they always want done a certain way"],
-             "sets": 'store_signals([{..., "pinned": true}])',
-             "if_they_dont_care": "skip it; pin them as they come up"},
-        ]
-
     def _summary_line(self, hot: int, pins: int, total: int, archived: int = 0,
                       summaries: int = 0) -> str:
         """One short, human-readable line the agent can relay in conversation. The user cannot see
@@ -3624,6 +3505,16 @@ class DumbMemory:
         meaning_off = self._rank_mode("-") == "keyword"
         adjusted = {k: v for k, v in self._file_adjusted.items()
                     if getattr(self, k, None) == v.get("applied")}      # until the dial is set again
+        # A default that moved under this memory is said here, in ONE session: the settings file
+        # is written at the next save after this (``_settle_defaults``), and the next session then
+        # reads the value as the memory's own. Not written from here: this call changes nothing.
+        # And not said while matching by meaning is off: the pass mark is a mark for meaning, so
+        # nothing has changed for this memory yet. It is kept for the session that has it on.
+        held_by_lock = any(v.get("held") for v in self._default_moved.values())
+        moved = {} if meaning_off else {k: {"was": v["was"], "now": v["now"]} for k, v in self._default_moved.items()
+                                        if getattr(self, k, None) == v["now"]}
+        if moved:
+            self._default_told = True
         can_ask = [
             {"say": "you're my <role>; prioritise <X>",
              "changes": "what memory keeps + pins first (importance_policy)", "works": "either mode, at once"},
@@ -3645,9 +3536,10 @@ class DumbMemory:
             {"say": "weight recent / exact-term matches more",
              "changes": "retrieval weights", "works": "auto: freely; guided: on your say-so"},
             {"say": "be less strict when you look things up / you keep saying nothing matches",
-             "changes": "how sure recall must be that a card is about the question (relevance_floor — "
-                        "lower it, e.g. 0.40, to answer more loosely worded questions; "
-                        f"{_RELEVANCE_FLOOR_MIN:.2f} is the lowest it goes)",
+             "changes": "how sure recall must be that a card is about the question (relevance_floor, "
+                        f"{_RELEVANCE_FLOOR:.2f} unless set: lower it if it keeps saying nothing "
+                        "matches, raise it, e.g. 0.45, if replies bring cards that are not about "
+                        f"the question; {_RELEVANCE_FLOOR_MIN:.2f} is the lowest it goes)",
              "works": ("NOT AT PRESENT: matching by meaning is off, and this setting only acts when "
                        "it is on" if meaning_off else "auto: freely; guided: on your say-so")},
             {"say": "manage your own memory / stop checking with me",
@@ -3660,45 +3552,7 @@ class DumbMemory:
         # leads with whatever is outstanding RIGHT NOW, so a host that truncated the instructions is
         # fully recoverable: an agent that reaches guidance() can learn the whole protocol from here.
         you_should = list(self._outstanding())
-        you_should += [
-            {"when": "you pick up a task, ticket or question — before you plan anything",
-             "do": 'before_you_start("<what you are about to do>")',
-             "why": "returns the standing rules AND what memory holds for this task in one call, "
-                    "without you having to invent a search query"},
-            {"when": "a store result shows 'imbalance' (stores with no recalls)",
-             "do": "recall(...) before your next answer",
-             "why": "writing without reading is the same as having no memory at all"},
-            {"when": "recall returns matched:false",
-             "do": "say you don't have it, then store the answer once you learn it",
-             "why": "the cards shown are only the closest — answering from them is how an agent "
-                    "learns to distrust its own memory"},
-            {"when": "before choosing an approach, tool, library or command", "do": "recall(query)",
-             "why": "the choice may already be decided and stored"},
-            {"when": "before asserting what the user wants, prefers or uses", "do": "recall(query)",
-             "why": "going only on the live chat is how a stored preference gets contradicted"},
-            {"when": "before repeating or acting on a past decision", "do": "recall(query)",
-             "why": "decisions come back flagged when they may have gone stale"},
-            {"when": "starting work in a scope you have worked in before",
-             "do": 'recall("standing decisions rules preferences"), list(pinned=true) for the '
-                   "standing staples, and context_cards(agent=<you>) for what you were last on",
-             "why": "orient on the standing decisions and your own last focus before the first real "
-                    "answer, instead of rediscovering them mid-task"},
-            {"when": "the user states a durable fact, decision, command or preference",
-             "do": "store_signals([...]) with volatility set", "why": "this is the write half"},
-            {"when": "a stored value changed", "do": 'store the new fact with "supersedes":[old_id]',
-             "why": "keeps one living card per fact; the old one is kept as [older]"},
-            {"when": "you acted on a remembered how-to",
-             "do": 'procedure_outcome(ids, "worked"|"failed")',
-             "why": "how a procedure earns or loses trust — otherwise stale steps keep being served"},
-            {"when": "store_signals returns please_summarise", "do": "store_summary(text, source_ids)",
-             "why": "ignoring it grows the hot tier and makes every later recall more expensive"},
-            {"when": "you set memory up, recall from it, or save to it",
-             "do": "tell the user in ONE short line — stats()['summary'] is written for this",
-             "why": "they cannot see your tool calls, so silence looks identical to memory not "
-                    "working; this is how 'my agents aren't using it' went unnoticed"},
-            {"when": "scoping a task, or onboarding", "do": "knowledge_gaps()",
-             "why": "retrieval can never find a fact nobody gave you"},
-        ]
+        you_should += you_should_always()
         # Anything urgent goes at the TOP LEVEL, not buried in a list. Field evidence: an agent read
         # guidance(), named itself, and STILL never set an importance_policy — the very gap this all
         # started with. you_should[0] said to; it was one entry among twelve. action_required is the
@@ -3708,7 +3562,7 @@ class DumbMemory:
         return {"autonomy": self.autonomy, "current": current,
                 **({"action_required": action_required} if action_required else {}),
                 **({"first_run_approach": _FIRST_RUN_APPROACH,
-                    "first_run_questions": self._first_run_questions()} if first_run else {}),
+                    "first_run_questions": first_run_questions()} if first_run else {}),
                 "locked": locked_info,
                 "yours_in_any_mode": ["importance_policy", "store", "pin", "unpin", "supersede",
                                       "recall", "summarise", "delete", "scope", "context/id cards"],
@@ -3721,6 +3575,19 @@ class DumbMemory:
                                            "allow. The values in use are the 'applied' ones; the file "
                                            "is rewritten the next time a setting is changed. Tell the "
                                            "user.")} if adjusted else {}),
+                **({"default_changed": moved,
+                    "default_changed_note": (
+                        "The pass mark for meaning (relevance_floor) starts at 0.35 from version "
+                        "0.1.8, where it was 0.45: recall hands over more cards that are worded "
+                        "differently from the question, and replies are longer, by about half. "
+                        + ("It is locked from outside with no value written, so it holds the "
+                           "built-in default, and that is what moved. To hold the old one, write "
+                           "relevance_floor=0.45 in SIGNAL_MEMORY_LOCK. "
+                           if held_by_lock else
+                           "This memory's settings file held the old default, so it has moved "
+                           "with it. To keep the old strictness: configure(relevance_floor=0.45, "
+                           "user_requested=true). ")
+                        + "Tell the user once.")} if moved else {}),
                 "can_ask": can_ask,
                 "you_should": you_should,
                 "note": ("\"Guided\" locks the LIFECYCLE DIALS ONLY (listed in locked_in_guided) so "
@@ -3953,6 +3820,13 @@ class DumbMemory:
             cfg["knowledge_slots"] = self.knowledge_slots    # omit when default -> unset
         cfg["autonomy"] = self.autonomy
         cfg["_locked"] = sorted(self._locked)               # locks + mode travel with the scope
+        cfg["_defaults"] = _SETTINGS_DEFAULTS               # which defaults these values were set under
+        # A default that moved and that nobody has been told about yet: the file now holds the
+        # new value, so this is all that is left to say it was ever the old one.
+        untold = {k: v["was"] for k, v in self._default_moved.items()
+                  if not self._default_told and getattr(self, k, None) == v["now"]}
+        if untold:
+            cfg["_moved"] = untold
         if getattr(self, "_policy_set_at", None):
             cfg["_policy_set_at"] = self._policy_set_at
         os.makedirs(os.path.dirname(cp) or ".", exist_ok=True)
@@ -3998,6 +3872,45 @@ class DumbMemory:
         except OSError:
             pass
 
+    def _settle_defaults(self) -> None:
+        """Once guidance has said that a default moved (see ``guidance``), bring the settings
+        file under the new defaults, so that the next session is not told again. Done with a
+        save, which writes anyway.
+
+        ONLY what the note was about is changed, in the file AS IT STANDS NOW. Another session
+        may have set a role, a dial or a lock since this one read the file; writing this
+        session's own copy of every setting over it undid that (second review, 2026-12-28)."""
+        if not (self._default_told and self._default_moved) or self._default_settled:
+            return
+        try:
+            import json
+            import os
+            cp = self._config_path()
+            with open(cp) as f:
+                cfg = json.load(f)
+            was = json.dumps(cfg, sort_keys=True)
+            written_under = cfg.get("_defaults")
+            current = isinstance(written_under, int) and written_under >= _SETTINGS_DEFAULTS
+            locked = set(_list_of(cfg.get("_locked")))
+            for k, v in self._default_moved.items():
+                if not current and cfg.get(k) == v["was"] and k not in locked:
+                    cfg[k] = v["now"]                   # the old default, which nobody chose
+            if not current:
+                cfg["_defaults"] = _SETTINGS_DEFAULTS
+            cfg.pop("_moved", None)                     # said now
+            if json.dumps(cfg, sort_keys=True) != was:
+                tmp = cp + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(cfg, f)
+                os.replace(tmp, cp)
+            # Done, and left alone from here on: what a session writes there LATER is its
+            # own choice (a session of an older version that sets 0.45 after the note is
+            # not moved a second time). A file that could not be read or written is tried
+            # again at the next save.
+            self._default_settled = True
+        except Exception:                               # whatever it is, it must not fail the save
+            pass
+
     def _take_config(self, cfg: dict) -> None:
         if True:
             locked = set(_list_of(cfg.get("_locked")))
@@ -4008,6 +3921,31 @@ class DumbMemory:
             held = self._hard_locked - {"importance_policy"}
             self._lock_ignored = {k: cfg[k] for k in held
                                   if k in cfg and cfg[k] != self._hard_values.get(k, getattr(self, k, None))}
+            # A file from before 0.1.8 holds the pass mark of that time whether anybody chose it or
+            # not (see ``_SETTINGS_DEFAULTS``). Read there, the new default would never reach a
+            # memory that is already in use. A pass mark the agent locked is the user's and stays.
+            written_under = cfg.get("_defaults")
+            current = isinstance(written_under, int) and written_under >= _SETTINGS_DEFAULTS
+            untold = cfg.get("_moved") if isinstance(cfg.get("_moved"), dict) else {}
+            old_default = not current and cfg.get("relevance_floor") == _RELEVANCE_FLOOR_BEFORE
+            from_before = old_default and "relevance_floor" not in locked
+            # ...or a file this version wrote before anyone had been told (``_persist_config``).
+            pending = (untold.get("relevance_floor") == _RELEVANCE_FLOOR_BEFORE
+                       and cfg.get("relevance_floor") == _RELEVANCE_FLOOR)
+            moved = {"relevance_floor": {"was": _RELEVANCE_FLOOR_BEFORE, "now": _RELEVANCE_FLOOR}}
+            if "relevance_floor" in held:
+                # Locked from outside. With a value written, the lock holds it and nothing moved.
+                # With none, the lock holds the built-in default, and that is what moved: it is
+                # not "the file holds another value", which is how it was reported (review).
+                # (The agent's own lock on it changes nothing here: the outside lock is over it.)
+                if (old_default or pending) and "relevance_floor" not in self._hard_values:
+                    self._lock_ignored.pop("relevance_floor", None)
+                    self._default_moved = {"relevance_floor": dict(moved["relevance_floor"], held=True)}
+            elif from_before:
+                cfg = {k: v for k, v in cfg.items() if k != "relevance_floor"}
+                self._default_moved = moved
+            elif pending:
+                self._default_moved = moved
             cfg = {k: v for k, v in cfg.items() if k not in held}
             res = self._apply_config(cfg, persist=False, force=True)   # saved values for everything else
             # A value the file holds outside a dial's range is brought into range, and guidance

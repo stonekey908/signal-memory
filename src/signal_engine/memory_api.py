@@ -86,8 +86,10 @@ class Memory:
     # -- read -------------------------------------------------------------------------------
 
     def recall(self, query: str, limit: int = 5) -> dict:
-        """One-call recall: the most relevant cards WITH their content, plus summaries you can drill
-        for older history. The everyday read path — see ``DumbMemory.recall``."""
+        """One-call recall: the most relevant cards WITH their content, cards folded into a summary
+        included, each in its place and marked ``archived``. ``summaries`` lists the summary each
+        such card sits behind (``drill`` one for the rest of what it holds). The everyday read
+        path — see ``DumbMemory.recall``."""
         return self.engine.recall(query, limit=limit)
 
     def search(self, query: str, k: Optional[int] = 8) -> List[dict]:
