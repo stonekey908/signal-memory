@@ -17,11 +17,20 @@ Tools the agent uses:
 
 from __future__ import annotations
 
+import json
 import re
+from array import array
 from typing import List, Optional
 
 from signal_engine.keyword_store import KeywordStore
 from signal_engine.salience import SalienceFilter
+from signal_engine.dates import _date_span, _parse_date, _saved_by, _saved_on, _time_order  # noqa: F401  (re-exported)
+from signal_engine.guard import (_REDACTED_WARNING, _guard_note, _redact_any,  # noqa: F401
+                                 _redact_secrets)
+from signal_engine.intake import _list_of, _plain_card, _text_of
+from signal_engine.words import (_BAR_FILLER, _NEGATIONS, _ORDER_WORDS, _PADDING, _STANDING_WORDS, _STOP,  # noqa: F401
+                                 _bar_words, _detail_changed, _distinctive, _entities, _is_standing_query,
+                                 _jaccard, _orphan_entities, _stem, _tokens, _words)
 from signal_engine.signal import Signal, behavioural_signal, fact_signal
 from signal_engine.operating_manual import OPERATING_MANUAL  # noqa: F401  (re-exported)
 
@@ -36,8 +45,38 @@ _IMBALANCE_AFTER = 3          # consecutive stores with no recall before the res
                               # and ONLY if there are cards the agent has not seen this session
 _ALREADY_NAMED = 5            # store reply: how many already-stored cards a "stored: 0" names
 _RECALL_ARCHIVE_ROOM = 3      # recall(): places kept for the best archived matches when active ones fill the reply
-_FULL_TEXT_TOP = 3            # recall(): the top cards are the likely ANSWER; they are never snippeted
-_RULE_SNIPPET = 600           # before_you_start(): a rule is followed, not skimmed — full unless long
+_UNLABELLED_NAMED = 20        # unlabelled cards a save reply names; list(unlabelled=true) has the rest
+_NEXT_BEST = 20               # cards after the best that keep their text until every card past them is counted
+_IDS_ECHOED = 500             # ids get() names back as not sent; _UNKNOWN_ECHOED as not known
+_UNKNOWN_ECHOED = 50
+_ID_SHOWN = 80                # characters of an id memory does not know that a reply says back
+_KEYWORD_SHOWN = 80           # characters of one keyword a reply shows (the keyword is kept whole)
+_SLOT_NAME = 200              # characters of the name of a knowledge slot
+_ECHO = 300                   # characters of a task description a briefing repeats back
+_KEYWORDS_SHOWN = 40          # keywords of one card a reply carries; all of them are kept and searched
+_FULL_TEXT_TOP = 3            # recall(): the best cards are the likely ANSWER; they are shortened last
+# How big ONE reply may be. A card that cleared the bar is context the reader asked for, so it is
+# sent whole. The only reason left to shorten one is the size of the reply: the host sets a tool
+# result aside in a file past 50,000 characters (and past 25,000 tokens), and the reader then gets
+# a pointer in place of its cards. So the FINISHED reply is measured, with everything in it, in
+# bytes: a byte count is never under the character count, and it also keeps text written in
+# Japanese or Russian under the token limit. History, both found by review on 2026-12-26: the
+# first cut was 240 characters INCLUDING the card's warning and date, so a relevant
+# 720-character card arrived with 56 of its own; the second counted card text only, so replies
+# still passed 50,000 and a tight briefing sent task cards with no text at all.
+_REPLY_LIMIT = 46000          # bytes of one finished reply
+_EXCERPT = 600                # chars of a card's OWN words kept when it does have to be shortened
+_MIN_SAVING = 300             # an excerpt has to save at least this, or the card stays whole: a
+                              # 601-character card "shortened" to 530 made the reply longer
+_CODE_REACH = 120             # an excerpt runs on this far to finish a command it ended inside
+_ROW_BYTES = 250              # about what a card's labels (id, title, keywords, flags) take in a reply
+_LONG_CARD_WORDS = 150        # A card over this is named in the save reply as one to split. One card,
+                              # one point: a card is matched, replaced and handed over as a unit.
+                              # Measured, same fifteen facts and nine questions: one card of 3,100
+                              # characters, three of about 1,000, fifteen of about 210 scored the same
+                              # fact 0.10, 0.36 and 0.52 when each card was read whole. Reading by
+                              # sentence (see _PIECE_LIMIT) recovers the match; it does not make a long
+                              # card cheaper to send or possible to replace one point at a time
 _PIN_SATURATION_MIN = 8       # warn about pins only once there are enough cards for it to matter
 _PIN_SATURATION_RATIO = 0.5   # ...and at least this share of current cards is pinned
 _IMPORT_DEFAULT_SECTIONS = ("gotcha", "rule", "convention", "decision", "command", "build", "test",
@@ -67,6 +106,52 @@ _MEANING_LONG_WORDS = 120     # the embedding model reads a limited length of te
                               # for the default model). A longer card had its title and keywords cut
                               # off, because they came last: measured 0.10 against 0.34 for the same
                               # card. Past this many words they go first.
+# A SECOND LOOK, SENTENCE BY SENTENCE, WHEN NOTHING PASSED. One vector has to stand for
+# everything a card says, and the model stops reading after 256 word pieces (about 200 words).
+# Measured with the model the product uses: the same fifteen facts as one 3,100-character card
+# answered 3 of 9 questions (the model had read 38% of it), as fifteen cards 8 of 9; on three
+# labelled stores with the facts stored one, four, six, twelve and forty to a card, 39, 22, 13, 7
+# and 5 of 61 reworded questions.
+# The first build read every card a sentence at a time and let a sentence's score stand in for
+# the card's everywhere: in the order of the cards and in every way over the bar. A review ran
+# that on a project of 150 long cards that mention each other's subjects: 14.7 cards a question
+# where 9.8 had come back, 40% of them on the subject where 74% had been, the first recall five
+# times the work. One matching sentence says a card MENTIONS the subject, which is what the bar
+# exists to tell from being about it.
+# So the order and the usual test go by the whole card, as they always have, and sentences are
+# read only when NO card passed: when the reply would otherwise be "nothing stored is about
+# this". Then the closest long cards are read a sentence at a time, and the one card whose best
+# sentence is the closest of all is handed over, if that sentence clears the pass mark with
+# room to spare: marked as found that way, with the sentence. Each number below was chosen by
+# measurement (699 such recalls on eleven stores, 370 off-topic lines among them):
+#   * the sentence must score ``_SENTENCE_MARGIN`` over the pass mark. There are many more
+#     sentences than cards, so more of them pass by accident. At the pass mark itself 128
+#     answers were found, 27 wrong cards handed over and 5 off-topic lines answered; at 0.10
+#     over it, 86, 4 and none.
+#   * only the ``_SENTENCE_LOOK`` closest long cards are read, and ``_SENTENCE_BUDGET`` sentences
+#     in a session. Measured on one store of 164 long cards: the closest five within that
+#     allowance found 15 answers of 61, the closest ten with no allowance 16, every long card
+#     18; reading every card also answered an off-topic line by a sentence, which five and ten
+#     did not. On the smaller labelled stores five and ten gave the same answers. With no
+#     limit a review counted 6,086 texts handed to the model over 140 questions that found
+#     nothing, on 300 long cards, where the published version handed it 280.
+#   * a card of ``_SENTENCE_CARD_WORDS`` words or fewer is left alone: one vector covers it, and
+#     its short sentences are what matched by accident (five of six cards handed over on stores
+#     of short cards were wrong).
+#   * a sentence is read without the card's title in front: with it, a weak sentence under a
+#     title that suits the question passed.
+_SENTENCE_ROOM = 1            # recall(): cards handed over on the strength of one sentence
+_SENTENCE_MARGIN = 0.10       # ...which has to clear the pass mark by this much
+_SENTENCE_LOOK = 5            # ...among this many of the closest long cards
+_SENTENCE_BUDGET = 2000       # sentences read in one session; after that, only the cards already read
+_SENTENCE_CARD_WORDS = 40     # ...a long card being one of more than this many words
+_SENTENCE_CARDS_HELD = 1000   # cards whose sentences stay in memory; the first read are dropped first
+_PIECE_MIN_WORDS = 4          # a shorter sentence ("Note:", "e.g.") joins the one after it
+_PIECE_MAX_WORDS = 80         # a longer one (a list, a block of code) is read in overlapping windows
+_PIECE_WINDOW = 60            # ...of this many words,
+_PIECE_STEP = 40              # ...each starting this many words after the last
+_PIECE_LIMIT = 40             # most parts one card is read in; past it, sentences are grouped
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|\n+")
 _BAR_KEYWORD_ONLY = 0.5       # no embedder to back it up: body-only evidence must cover this much
 _BAR_UBIQUITY_MIN_CARDS = 8   # a word on the title/keywords of MORE THAN HALF the cards (a
 _BAR_UBIQUITY_SHARE = 0.5     # project's own name) tells cards apart from nothing. Half, not a
@@ -87,8 +172,6 @@ _FOLD_MIN_AGE_HOURS = 6       # please_summarise never folds a card younger than
 _SUMMARY_KEYWORDS_SHOWN = 15  # a summary's manifest shows its 15 most shared keywords (they carried
                               # 54 to 80 each, ~3,000 chars on every recall); all are kept for search
 _POLICY_STALE_DAYS = 7        # before_you_start asks whether the role is still right after this long
-_SNIPPET = 240                # chars of content per card once a result set is big enough to skim;
-                              # cheap recalls get called more often, and frequency is the whole game         # recall() is the LEAN one-call path: just enough summaries to drill back
 
 # The generic "what a project scope usually needs answered" slot schema. Each slot -> the
 # trigger terms that count a card as FILLING it. An agent can replace this per scope for its role
@@ -118,9 +201,10 @@ _CONFIGURABLE = {
 }
 
 
-def _words(t):
-    import re
-    return set(re.findall(r"[a-z0-9]+", (t or "").lower()))
+# A run of letters or digits that are not Latin: Greek, Cyrillic, Arabic, Hebrew, Hindi, Thai, Chinese,
+# Japanese, Korean, and digits written in another script. Accented Latin letters are Latin (French,
+# German, Polish, Vietnamese), and so are the signs written with it: µ, ª, º, ², ³, ½.
+_OTHER_SCRIPT = re.compile("[^\\W_a-zA-Z0-9\u00aa\u00b2\u00b3\u00b5\u00b9\u00ba\u00bc-\u024f\u1e00-\u1eff]+")
 
 
 # Sane ranges for the runtime dials — configure() casts freely, so a nonsensical value (a weaker
@@ -135,11 +219,24 @@ _UNIT = {"dedup_threshold", "lex_weight", "entity_weight", "recency_weight",
 # go above 1.0 to be more selective (and split cards a bad policy pinned). Ceiling comfortably above
 # the max stacked importance (~2.2); a value that high just means "nothing derives a pin".
 _PIN_THRESHOLD_MAX = 5.0
+# The pass mark for meaning cannot go lower than this. At 0 every card tested clears the bar, so a
+# chat line ("ok") came back with fifteen cards under the words "these cards are about your query"
+# (found by review, 2026-12-26). Measured on three labelled stores, 102 cards and 45 off-topic or
+# chat lines: none of the 45 got a card at 0.30, five did at 0.25, 28 at 0.15 and all 45 at 0.05.
+_RELEVANCE_FLOOR_MIN = 0.30
+# Dials that act only while matching by meaning is on. Without a working embedder the bar goes by
+# words alone, so setting one of these changes nothing, and the reply has to say so.
+_NEEDS_MEANING = ("relevance_floor", "wiki_link_sim", "wiki_surface_sim")
+_NO_EFFECT_NOW = ("Saved, but it changes nothing at present: matching by meaning is off, and this "
+                  "setting only acts when it is on. Until then words alone decide what clears the "
+                  "bar. Tell the user.")
 
 
 def _clamp_dial(key, val):
     if key in _MIN_ONE and val is not None:
         return max(1, int(val))
+    if key == "relevance_floor" and val is not None:
+        return min(1.0, max(_RELEVANCE_FLOOR_MIN, float(val)))
     if key in _UNIT and val is not None:
         return min(1.0, max(0.0, float(val)))
     if key == "pin_threshold" and val is not None:
@@ -149,83 +246,6 @@ def _clamp_dial(key, val):
     if key == "fold_min_age_hours" and val is not None:
         return min(168.0, max(0.0, float(val)))           # 0 = fold at once, at most a week
     return val
-
-
-_NEGATIONS = frozenset("not no never without cannot don doesn didn isn aren won shouldn mustn".split())
-_ORDER_WORDS = frozenset("not no never without over instead than rather before after then from versus vs".split())
-# Words that pad a sentence without changing what it says: "we really prefer", "is currently",
-# "copy it onto the server". Kept short on purpose: a word missing from this list costs one extra
-# card that the reply offers as a replacement; a word wrongly on it could hide a real change.
-_PADDING = frozenset("really very just quite simply basically actually definitely certainly absolutely "
-                     "strongly highly truly also please now currently generally usually typically still "
-                     "always onto upon via using through".split())
-
-
-def _detail_changed(new_text, old_text) -> bool:
-    """Two near-identical sentences that do NOT say the same thing. Field check, 2026-12-25: the
-    duplicate check dropped 'The deploy region is Osaka' as a copy of '... is Tokyo', and the
-    changed value was lost without a word. A second check the same day found the first fix only
-    covered one- and two-word changes: 'run the release script' against 'press Deploy in the
-    dashboard', or the same rule with 'on a Tuesday' added, were still dropped. With filler and
-    padding words set aside and plurals folded:
-
-      one or two words replaced in place   'region is Tokyo' / 'region is Osaka'       -> changed
-      two words trading places, where order
-      carries meaning (not, over, before)  'tabs, not spaces' / 'spaces, not tabs'     -> changed
-      a negation on one side only          'we deploy on Fridays' / 'we do not deploy' -> changed
-      the same sentence with one stretch   'run the script' / 'press Deploy in the
-      of it replaced, added or removed     dashboard'; '... on a Tuesday' added        -> changed
-      anything else                        the same words reshuffled or padded out     -> a restatement
-
-    The last-but-one rule looks for a frame: the words the two sentences open and close with,
-    which must cover at least half of the shorter one. A sentence rebuilt around the same words
-    ('X holds the secrets' / 'the secrets live in X') has no such frame, so it stays a
-    restatement. A wrongly kept restatement costs one extra card, which the reply offers as a
-    replacement; a wrongly dropped change loses what the user said. So when unsure, keep."""
-    import re
-
-    def raw(t):
-        return re.findall(r"[a-z0-9]+", (t or "").lower())
-    ra, rb = raw(new_text), raw(old_text)
-    a = [_stem(w) for w in ra if w not in _STOP and w not in _PADDING]
-    b = [_stem(w) for w in rb if w not in _STOP and w not in _PADDING]
-    if a == b:
-        return False
-    order_matters = bool((set(ra) | set(rb)) & _ORDER_WORDS)
-    if len(a) == len(b):
-        moved = [i for i in range(len(a)) if a[i] != b[i]]
-        if len(moved) <= 2:
-            if sorted(a[i] for i in moved) != sorted(b[i] for i in moved):
-                return True                                # a different word in the same place
-            return order_matters                           # two words swapped: only if order matters
-    if (set(a) ^ set(b)) & _NEGATIONS:
-        return True                                        # a negation on one side only
-    n = min(len(a), len(b))
-    head = 0
-    while head < n and a[head] == b[head]:
-        head += 1
-    tail = 0
-    while tail < n - head and a[len(a) - 1 - tail] == b[len(b) - 1 - tail]:
-        tail += 1
-    mine, theirs = a[head:len(a) - tail], b[head:len(b) - tail]
-    if sorted(mine) == sorted(theirs):
-        return order_matters                               # the same words in another order
-    return head + tail >= max(2, (n + 1) // 2)             # one stretch differs inside a shared frame
-
-
-def _distinctive(t):
-    """Identifier-shaped tokens: filenames, paths, versions, ports, numbers — anything carrying a
-    digit or a separator (. / - _). Two facts that differ on one of these are about DIFFERENT things
-    (``.env.production`` vs ``.env.staging``, ``port 8080`` vs ``9090``, ``v1.2`` vs ``v1.3``), so
-    lexical dedup must NOT merge them however much prose they share. Plain prose has none, so genuine
-    restatements are unaffected."""
-    import re
-    toks = re.findall(r"[a-z0-9][a-z0-9._/\-]*[a-z0-9]|[0-9]+", (t or "").lower())
-    return {w for w in toks if any(c.isdigit() for c in w) or any(c in "._/-" for c in w)}
-
-
-def _jaccard(a, b):
-    return len(a & b) / len(a | b) if a and b else 0.0
 
 
 def _now_iso() -> str:
@@ -247,100 +267,7 @@ def _age_days(ts: str, now=None) -> Optional[float]:
         return None
 
 
-# --- credential guard -------------------------------------------------------------------------
-# Memory is a plain JSON file on disk, shared across a scope, and cards outlive the session that
-# wrote them. An agent extracting "durable facts" from a coding session will otherwise persist an
-# API key. Telling it not to is an instruction; this is enforcement.
-#
-# REDACT, don't refuse. Refusing loses the whole card including the legitimate fact around the
-# secret ("deploy with TOKEN=sk-... via railway up" is worth keeping, minus the token). Redaction
-# keeps the fact, drops the value, and reports what happened so the agent can tell the user.
-#
-# Patterns are chosen for PRECISION over recall: a vendor-prefixed key is unambiguous, so it is
-# matched anywhere; a generic "token = ..." only counts with an assignment AND a long opaque value,
-# so "the deploy token lives in 1Password" and "run tests with make test" are untouched. This
-# guard is a floor against the obvious accident, NOT a DLP system.
-_SECRET_PATTERNS = [
-    # Vendor-prefixed keys are unambiguous, so they are matched anywhere and replaced whole.
-    ("Anthropic key",     re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"), "[redacted: credential]"),
-    ("OpenAI key",        re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}"), "[redacted: credential]"),
-    ("GitHub token",      re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}"),
-                          "[redacted: credential]"),
-    ("Slack token",       re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[redacted: credential]"),
-    ("AWS access key id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[redacted: credential]"),
-    ("Google API key",    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"), "[redacted: credential]"),
-    ("private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
-                          "[redacted: credential]"),
-    ("JWT",               re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-                          "[redacted: credential]"),
-    # Keep the scheme + host: "it is a postgres db at db.internal" is a fact worth keeping.
-    ("credentials in a URL",
-     re.compile(r"\b([a-z][a-z0-9+.-]*://)[^\s:/@]+:[^\s:/@]{4,}@"), r"\1[redacted]@"),
-    # Keep the NAME of the setting, drop the value: "RAILWAY_TOKEN=[redacted]" still records which
-    # credential the project uses and where it is set. Requires an assignment AND a long opaque
-    # value, so prose like "the deploy token lives in 1Password" is untouched.
-    ("assigned secret",
-     # \w* on both sides so RAILWAY_TOKEN / MY_API_KEY / db_password match too — "_" is a word
-     # char, so a bare \btoken\b never fires inside RAILWAY_TOKEN.
-     re.compile(r"""(?i)(\w*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key|private[_-]?key)\w*"""
-                r"""\s*[:=]\s*)['"]?[A-Za-z0-9+/_-]{16,}['"]?"""), r"\1[redacted]"),
-]
-
-
-def _redact_secrets(text: str):
-    """Return (clean_text, [what was found]). Empty list means nothing was touched."""
-    if not text:
-        return text, []
-    found = []
-    for name, pat, repl in _SECRET_PATTERNS:
-        if pat.search(text):
-            found.append(name)
-            text = pat.sub(repl, text)
-    return text, found
-
-
-def _redact_any(value, keys: bool = False):
-    """Redact credentials in a string, or in every string inside a list, tuple or dict. Numbers,
-    booleans and None pass through. Dict keys are field names and are left alone unless ``keys``
-    is set (a slot schema's keys are written by the agent). Returns (clean_value, [what was found]).
-
-    The save path used to NAME the fields it scanned. Field check, 2026-12-25: a test key in a
-    behaviour note's ``friction`` or ``sentiment`` went to disk as it was, because neither was on
-    the list, and the reply still said "redacted" for the one field that was. Walking every string
-    means a field added later cannot be forgotten."""
-    if isinstance(value, str):
-        return _redact_secrets(value)
-    if isinstance(value, (list, tuple)):
-        out, found = [], []
-        for v in value:
-            clean, f = _redact_any(v, keys)
-            out.append(clean)
-            found += f
-        return (tuple(out) if isinstance(value, tuple) else out), found
-    if isinstance(value, dict):
-        out, found = {}, []
-        for k, v in value.items():
-            if keys and isinstance(k, str):
-                k, f = _redact_secrets(k)
-                found += f
-            clean, f = _redact_any(v, keys)
-            out[k] = clean
-            found += f
-        return out, found
-    return value, []
-
-
-# What a write that is not a card save tells the agent when the guard fired (a summary, an agent
-# profile, a settings change). store_signals keeps its own wording, which names the card.
-_REDACTED_WARNING = (
-    "A credential was found in what you tried to store and has been REDACTED before saving — "
-    "memory is a plain file on disk and outlives this session. The rest was kept. Store the fact "
-    "and where the secret lives, never its value, and tell the user this happened.")
-
-
-def _guard_note(found) -> dict:
-    """The reply keys for a redaction: empty when nothing was found, so a clean write is unchanged."""
-    return {"redacted": sorted(set(found)), "warning": _REDACTED_WARNING} if found else {}
+# (The key guard lives in ``guard.py``.)
 
 
 def _verify_note(s: Signal) -> Optional[str]:
@@ -383,18 +310,102 @@ def _missing_labels(s: Signal) -> list:
                                    ("basis", getattr(s, "basis", None))) if not val]
 
 
-def _snip(text: str, limit: int = _SNIPPET) -> str:
-    """Cut ``text`` to about ``limit`` chars for skimming — but never inside a backtick span, so a
-    command ("run `make test PYTEST_ARGS=-x`") survives the cut intact. Field report: recall
-    truncated card bodies "at roughly a sentence", so "what command do I run" needed a second call."""
+_SENTENCE_STOPS = (". ", "! ", "? ", ".\n", "!\n", "?\n", "\n", "。", "！", "？")
+_FENCE = "```"
+_FENCE_LINE = re.compile(r"(?m)^[ \t]*(`{3,}|~{3,})")       # a line that opens or closes a block of code
+
+
+def _word_end(text: str, floor: int, limit: int) -> int:
+    """Where a cut can fall between words, at or before ``limit``."""
+    gap = max(text.rfind(ch, floor, limit) for ch in (" ", "\t"))
+    if gap >= floor:
+        return gap
+    comma = max(text.rfind(ch, floor, limit) for ch in ("、", "，", "；"))
+    if comma >= floor:
+        return comma + 1
+    # No gap in the last third: one long run, a web address or a path. Leave it out whole
+    # sooner than stop in the middle of it, where it would read as complete.
+    gap = max(text.rfind(ch, limit // 3, limit) for ch in (" ", "\t", "\n"))
+    if gap >= limit // 3:
+        return gap
+    # No gap anywhere near. Writing that has none between words (Japanese, Thai) is cut where
+    # the count falls: there is nowhere better. A run of plain letters and digits (base64, a
+    # minified file) is one thing, and part of it is worse than none: no excerpt.
+    return limit if ord(text[limit - 1]) > 127 or ord(text[limit]) > 127 else -1
+
+
+def _outside_code(text: str, cut: int, limit: int) -> int:
+    """A cut that fell inside code moves to the code's end when that is near, and otherwise to
+    before its start: half a command is worse than none. Covers `inline code` and fenced blocks."""
+    blocks = [(m.start(1), m.end(1)) for m in _FENCE_LINE.finditer(text)]
+    fences = [a for a, _ in blocks]
+    marks = fences
+    width = len(_FENCE)
+    if len([f for f in fences if f < cut]) % 2 == 0:       # not in a block: look at inline code
+        fenced = {i for a, b in blocks for i in range(a, b)}
+        marks = [i for i, ch in enumerate(text) if ch == "`" and i not in fenced]
+        width = 1
+    opened = [m for m in marks if m < cut]
+    if len(opened) % 2 == 0:
+        return cut
+    start = opened[-1]
+    later = [m for m in marks if m >= cut]
+    end = later[0] + width if later else -1
+    if 0 < end <= cut + _CODE_REACH:
+        return end
+    if start >= limit // 3:
+        return start
+    return end if end > 0 else cut                         # the code IS the card: all of it
+
+
+def _whole(value, default: int) -> int:
+    """A whole number that was sent, or ``default`` when what was sent is not one."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):         # nothing, a word, or a number without end
+        return default
+
+
+def _nbytes(text: str) -> int:
+    """Bytes of ``text`` as it goes down the pipe. Half an emoji (a lone surrogate, which JSON
+    can carry) has no UTF-8 form: counted strictly it stopped recall and the briefing dead."""
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _word_count(text: str) -> int:
+    """About how many words a text holds. Text written without spaces (Japanese, Chinese) has
+    few or none to count, so where the pieces between spaces run past 20 characters on
+    average, six characters stand for a word."""
+    text = text or ""
+    words = len(text.split())
+    return max(words, len(text) // 6) if words and len(text) / words > 20 else words
+
+
+def _snip(text: str, limit: int = _EXCERPT) -> str:
+    """Shorten ``text`` to about ``limit`` chars. It ends at a sentence where one finishes in the
+    last third, otherwise between words, and never inside code, so a command ("run `make test
+    PYTEST_ARGS=-x`") is shown whole or not at all. Field report: recall cut card bodies
+    mid-sentence, so "what command do I run" needed a second call. Review, 2026-12-26: a command
+    that ran more than 120 characters past the cut was left open, and text with no spaces (a web
+    address, Japanese) was cut wherever the count fell."""
     if len(text) <= limit:
         return text
-    cut = limit
-    if text.count("`", 0, cut) % 2 == 1:                  # cut landed inside an open `...`
-        close = text.find("`", cut)
-        if 0 <= close < cut + 120:
-            cut = close + 1
+    floor = limit - limit // 3
+    stop = max(text.rfind(mark, floor, limit) for mark in _SENTENCE_STOPS)
+    cut = stop + 1 if stop >= floor else _word_end(text, floor, limit)    # +1 keeps the full stop
+    if cut < 0:
+        return text                                       # nowhere to stop: all of it, or its name
+    cut = _outside_code(text, cut, limit)
+    if cut >= len(text):
+        return text
     return text[:cut].rstrip() + "…"
+
+
+_SHORTENED_NOTE = ("{n} of these are SHORTENED to keep this reply a safe size: they are listed under "
+                   "'shortened' with how much of each is missing. get([id]) returns a card whole — "
+                   "read it that way before you rely on a shortened one. ")
+_NOT_SENT = ('[not sent: this reply is at its size limit. get(["{id}"]) returns this card whole. '
+             'Read it before you rely on it.]')
 
 
 _FIRST_RUN_APPROACH = {
@@ -410,8 +421,11 @@ _FIRST_RUN_APPROACH = {
 
 def _manifest(s: Signal) -> dict:
     """The sharp, cheap card the agent routes over — no full content, no embedding."""
-    man = {"id": s.signal_id, "title": s.title, "keywords": list(s.keywords or []),
+    man = {"id": s.signal_id, "title": s.title,
+           "keywords": [k if len(k) <= _KEYWORD_SHOWN else k[:_KEYWORD_SHOWN] + "…" for k in list(s.keywords or [])[:_KEYWORDS_SHOWN]],
            "kind": s.kind, "older": bool(s.superseded_by)}
+    if len(s.keywords or []) > _KEYWORDS_SHOWN:            # one card with 6,000 keywords made every
+        man["keywords_total"] = len(s.keywords)            # reply that carried it 90,000 bytes
     # Only carry validation evidence when it EXISTS — an unvalidated card's manifest is
     # byte-for-byte what it was before the feature, so routing/token cost is unchanged by default.
     if getattr(s, "has_outcome_evidence", False):
@@ -443,103 +457,6 @@ def _cosine(a, b):
     return dot / (na * nb) if na and nb else 0.0
 
 
-_STOP = set(
-    "the a an of to in on for and or is are was were be been being with at by from as it this that "
-    "these those i you my your our their his her its how many much between till until do does did "
-    "have has had will would can could should about into over under have get got need want "
-    # Interrogatives carry no topic but appear in almost every query. Leaving them in meant
-    # "what is the capital of France" shared a token with a card about sabotage runners, and
-    # "change impact when a new asset arrives" scored a PERFECT lexical match on "when" alone
-    # (the IDF mass is normalised over query tokens present in the store, so one incidental
-    # common word can be 100% of it). Measured on a real 20-card store.
-    "what when where which why who whom whose whether".split()
-)
-
-
-def _tokens(text):
-    """Significant tokens for lexical matching: words 3+ chars (minus stopwords) and any number
-    2+ digits (keeps years/day-numbers like 2024, 25). This is what carries entity/date identity."""
-    out = set()
-    import re
-    for t in re.findall(r"[a-z0-9]+", (text or "").lower()):
-        if t.isdigit():
-            if len(t) >= 2:
-                out.add(t)
-        elif len(t) >= 3 and t not in _STOP:
-            out.add(t)
-    return out
-
-
-# --- the relevance BAR's own vocabulary ----------------------------------------------------------
-# Used ONLY by DumbMemory._relevance (the pass/fail bar). Ranking, dedup and the wiki-loop keep
-# using _tokens/_STOP untouched, so none of them move. Measured on real chat lines: "Yes off
-# you go" cleared the bar on 'yes'/'off', and "agree on all of the above please go ahead on 1,2,3
-# and 4" matched five cards on 'all'/'agree' plus the single digits. Grammar and conversation words
-# only — nothing here can be a card's subject.
-_BAR_FILLER = frozenset(
-    "yes yeah yep nope okay thanks thank please all but not off also just really very then than too "
-    "here there now again some any more most other such each both either anything everything "
-    "something nothing let lets sure maybe else out above below ahead going gone goes went see say "
-    "said tell told know think thought thing things stuff cant dont doesn isn aren wasn won didn "
-    "couldn shouldn wouldn whilst while ok "
-    # Pronouns and time-fillers (field report, Oct 2026): "What's the weather like where they
-    # live?" counted "they" and "like" as topic words, so the one real word was a quarter of the
-    # evidence and the Home card missed the bar.
-    "they them we you me us like today tonight tomorrow yesterday".split())
-
-
-def _stem(t: str) -> str:
-    """A deliberately small stemmer so 'carry' meets 'carries', 'fix' meets 'fixes' and 'decide'
-    meets 'decided'. One suffix, an undoubled consonant ('pinned' -> 'pin'), a trailing 'e'.
-    Numbers and short tokens are left alone — they are identifiers, not words."""
-    if t.isdigit() or len(t) <= 3:
-        return t
-    for suf, rep in (("ies", "y"), ("ing", ""), ("ed", ""), ("es", ""), ("s", "")):
-        if t.endswith(suf) and len(t) - len(suf) + len(rep) >= 3:
-            t = t[:len(t) - len(suf)] + rep
-            if len(t) > 3 and t[-1] == t[-2] and t[-1] not in "slz":
-                t = t[:-1]
-            break
-    if len(t) > 3 and t.endswith("e"):
-        t = t[:-1]
-    return t
-
-
-def _bar_words(text) -> set:
-    """Stems of the meaningful words in ``text``, minus conversational filler."""
-    return {_stem(t) for t in _tokens(text) if t not in _BAR_FILLER}
-
-
-_STANDING_WORDS = frozenset(
-    {_stem(t) for t in "standing decision decisions rule rules preference preferences convention "
-                       "conventions staple staples pinned pin pins always guideline guidelines principle "
-                       "principles policy policies".split()})
-
-
-def _is_standing_query(query: str) -> bool:
-    """A query made only of orientation words ("standing decisions rules preferences") asks for the
-    standing rules, not for cards that happen to contain those words. Field report 2026-10-02: that
-    exact query, which session-start instructions tell agents to run, returned one old data-model
-    decision from a store with 11 pinned rules."""
-    words = _bar_words(query)
-    return bool(words) and words <= _STANDING_WORDS
-
-
-def _orphan_entities(text) -> set:
-    """Identifiers the word tokeniser cannot carry at all — 'CI', 'v1.2' — so a query made of one
-    still has something to match on. An entity with any part that survives ``_tokens`` ('gpt-4',
-    'PROJ-2911', 'CLAUDE.md') is already carried by its words and is not counted twice. A bare
-    number is never an orphan: two or more digits are a word already, and one digit is noise."""
-    import re
-    out = set()
-    for e in _entities(text):
-        if e.isdigit() or e in _BAR_FILLER or e in _STOP:
-            continue
-        if not _tokens(" ".join(re.findall(r"[a-z0-9]+", e))):
-            out.add(e)
-    return out
-
-
 # Coverage questions (summarise / order events / reason across sessions) need MANY cards; precise
 # questions get distracted by them. Depth is inferred from the QUESTION WORDING.
 _BREADTH_HINTS = (
@@ -559,47 +476,6 @@ def wants_breadth(query: str) -> bool:
 # specific handles a temporal/precise question keys on — proper nouns, versions, and dates. Separately,
 # cards are time-ordered (by any date they carry, else insertion order) so "what order / before / after
 # / most recent" questions can be answered by REASONING over the sequence, not just recalling a fact.
-
-_MONTH = {m: i for i, m in enumerate(
-    "jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
-
-
-def _entities(text: str):
-    """Entity-like tokens (case-sensitive source): proper nouns / acronyms (Capitalised or ALLCAPS)
-    and anything carrying a digit (versions, years, dates — v3, gpt-4, 2026-07). Lowercased for match.
-    These are the exact handles ('Railway', 'JWT', '2026-03') a precise/temporal question turns on."""
-    out = set()
-    import re
-    for i, raw in enumerate(re.findall(r"[A-Za-z0-9][A-Za-z0-9\-./]*", text or "")):
-        tok = raw.strip("-./")
-        if not tok:
-            continue
-        low = tok.lower()
-        if any(ch.isdigit() for ch in tok):
-            out.add(low)                                  # versions / years / dates
-        elif tok[0].isupper() and len(tok) >= 2 and low not in _STOP:
-            if tok.isupper() or i > 0:                    # keep acronyms + mid-text proper nouns;
-                out.add(low)                              # skip a Title-case FIRST word (sentence noise)
-    return out
-
-
-def _parse_date(text: str):
-    """First date-like mention as a sortable (year, month, day), else None. Handles 2026-07-13 /
-    2026/7 / '2026-07' / 'March 2026' / a bare 4-digit year. Only 19xx/20xx years count as dates, so
-    a '9am' or 'top_k=50' number is never mistaken for a timestamp."""
-    import re
-    t = text or ""
-    m = re.search(r"\b(20\d{2}|19\d{2})[-/](\d{1,2})(?:[-/](\d{1,2}))?", t)
-    if m and 1 <= int(m.group(2)) <= 12:
-        return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 1))
-    m = re.search(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(20\d{2}|19\d{2})",
-                  t.lower())
-    if m:
-        return (int(m.group(2)), _MONTH[m.group(1)], 1)
-    m = re.search(r"\b(20\d{2}|19\d{2})\b", t)
-    if m:
-        return (int(m.group(1)), 1, 1)
-    return None
 
 
 _ORDER_HINTS = ("what order", "in order", "order did", "order in which", "sequence", "chronolog",
@@ -626,7 +502,6 @@ def wants_temporal(query: str) -> bool:
     return any(h in q for h in _TEMPORAL_HINTS)
 
 
-
 def _from_disk(fn):
     """Start a call from what the memory file holds NOW. Two sessions on one project share the
     file, and each used to work from the copy it read when it started: it did not see what the
@@ -646,6 +521,14 @@ def _from_disk(fn):
         finally:
             self._call_depth = depth
     return call
+
+
+def _role_words(value) -> list:
+    """The kinds or keywords of a role. A list of words, which is what is asked for, is taken as
+    it stands; a bare word is one word; anything else is read as the text it can be."""
+    if isinstance(value, (list, tuple, set, frozenset)) and all(isinstance(v, str) for v in value):
+        return list(value)
+    return _list_of(value)
 
 
 class DumbMemory:
@@ -701,7 +584,17 @@ class DumbMemory:
         # Dynamic k: coverage-style questions retrieve ``broad_k`` cards instead of ``narrow_k``
         # (default 2x). Precise questions stay tight. None -> 2 * narrow_k.
         self.broad_k = broad_k if broad_k is not None else narrow_k * 2
+        self._embed_ok = False  # the embedder has answered at least once in this process
+        self._aside_told = None   # the copy of a damaged memory file a save reply has named
+        self._text_made = None    # {(card id, limit): text} while one reply is being sized, else None
+        self._held = {}           # {(card id, state): bytes} for the reply being sized
+        self._settings_aside = None   # {"copy", "why"} when the settings file could not be read
+        self._file_adjusted = {}  # dials whose value in the settings file was out of range
         self._emb_cache = {}   # signal_id -> vector (lazy; local embed is ~5ms/card on an M2)
+        self._piece_cache = {}  # signal_id -> [(sentence, vector)] (see _SENTENCE_ROOM); made at the
+                                # first recall that needs them, never at a save
+        self._asked = (None, None)  # the last question and its vector: one recall asks for it four times
+        self._sentences_read = 0    # sentences handed to the model this session (see _SENTENCE_BUDGET)
         # Hybrid retrieval: ranking = cosine + lex_weight * (IDF-weighted keyword overlap). Embedding
         # gets the gist; the lexical term nails EXACT entity/date identity — a query naming "translation
         # API" or "sprint review" pulls those specific cards up even when generic words (sprint,
@@ -751,7 +644,7 @@ class DumbMemory:
         # or an entity with the query (hard topical evidence), or, with a live embedder, meets
         # `relevance_floor` on meaning alone. Nothing clears it -> matched:false and the cards are
         # labelled CLOSEST, not relevant.
-        self.relevance_floor = relevance_floor
+        self.relevance_floor = _clamp_dial("relevance_floor", relevance_floor)
         # 0.3 admits one-of-three ("changing the deploy pipeline" vs a deploy card) while still
         # rejecting the measured off-topic cases, which land at 0.0 now that question words are
         # stopwords. Set deliberately at the 1/3 boundary, not rounded up past it.
@@ -801,6 +694,8 @@ class DumbMemory:
         self._locked: set = set()
         self._hard_locked: set = self._parse_lock(_os.getenv("SIGNAL_MEMORY_LOCK"))
         self._hard_values: dict = self._parse_lock_values(_os.getenv("SIGNAL_MEMORY_LOCK"))
+        self._lock_unknown = sorted({name for name, _ in self._lock_entries(_os.getenv("SIGNAL_MEMORY_LOCK"))
+                                     if name not in self._LOCKABLE and name not in ("autonomy", "all")})
         self._lock_ignored: dict = {}     # saved values the outside lock overrode at load
         # AUTONOMY: "guided" (default) — the lifecycle dials (decay, capacity, batch size, pins,
         # retrieval weights) are LOCKED, so memory behaves predictably and the agent works within it
@@ -816,32 +711,32 @@ class DumbMemory:
     # -- write path (agent has already EXTRACTED; server just curates + stores) --------------
 
     def _to_signal(self, d) -> Optional[Signal]:
+        """A card from what was sent, already in plain form (``_plain_card``): every text field
+        is text and every list a list of texts, whatever was sent."""
         if isinstance(d, Signal):
             return d
-        kind = (d.get("kind") or "fact").lower()
-        if kind == "behavioural":
-            desc = d.get("description") or d.get("content") or ""
+        text = lambda key: d.get(key) or ""                             # noqa: E731
+        if (text("kind") or "fact").lower() == "behavioural":
+            # Both texts are kept. A note sent with a description AND content used to lose the
+            # content without a word.
+            desc = " ".join(dict.fromkeys(t for t in (text("description"), text("content")) if t))
             # A behavioural signal must carry at least one behavioural field; if the agent gave none,
             # fall back to putting the description in `interaction` so the note is kept, not dropped.
-            interaction = d.get("interaction")
-            if not any([d.get("sentiment"), d.get("friction"), d.get("tool_choice"), interaction]):
-                interaction = desc or (d.get("title") or "note")
-            return behavioural_signal(title=d.get("title") or "note",
-                                      description=desc,
+            fields = {f: text(f) or None for f in ("sentiment", "friction", "tool_choice", "interaction")}
+            if not any(fields.values()):
+                fields["interaction"] = desc or (text("title") or "note")
+            return behavioural_signal(title=text("title") or "note", description=desc,
                                       keywords=d.get("keywords") or [],
-                                      sentiment=d.get("sentiment"), friction=d.get("friction"),
-                                      tool_choice=d.get("tool_choice"), interaction=interaction,
-                                      importance_base=float(d.get("importance", 0.5)),
-                                      pinned=bool(d.get("pinned", False)))
-        content = (d.get("content") or "").strip()
+                                      importance_base=d.get("importance", 0.5),
+                                      pinned=bool(d.get("pinned")), **fields)
+        content = text("content")
         if not content:
             return None
-        return fact_signal(title=(d.get("title") or content)[:80], content=content,
-                           description=d.get("description") or "", keywords=d.get("keywords") or [],
-                           importance_base=float(d.get("importance", 0.5)),
-                           pinned=bool(d.get("pinned", False)),
-                           volatility=d.get("volatility"),       # invariant|decision|external
-                           basis=d.get("basis"))                 # seen|told|assumed
+        return fact_signal(title=(text("title") or content)[:80], content=content,
+                           description=text("description"), keywords=d.get("keywords") or [],
+                           importance_base=d.get("importance", 0.5), pinned=bool(d.get("pinned")),
+                           volatility=d.get("volatility") or None,   # invariant|decision|external
+                           basis=d.get("basis") or None)             # seen|told|assumed
 
     def _dedup(self, signals):
         # Each existing/candidate fact -> (word set, distinctive-identifier set, keyword set). A drop
@@ -854,18 +749,61 @@ class DumbMemory:
         # words or adds a "not" (``_detail_changed``) is kept, and noted in ``self._changed`` so the
         # save reply can offer the card it resembles as a likely replacement.
         def _feat(s):
+            # ``_words`` reads Latin letters and digits only, so two things are kept beside
+            # them. ``other``: what the text says in any other script, run by run. Two cards
+            # are a copy only if that is the same in both: two Japanese cards that both said
+            # "API" and "30" used to be one card. Where it IS the same (or there is none) the
+            # published check decides, so an English card with "CO₂" or "μs" in it is
+            # compared as it always was. ``whole``: the text itself, for a card with no Latin
+            # words at all, where only the same text is a copy (an exact repeat used to be
+            # stored again). Three earlier rules each lost something: comparing the other
+            # script's letters called a card with a "not" added a copy; "the same text, spacing
+            # aside" refused a card that differed by one space, which in Korean or Russian is
+            # another sentence; and treating any card with one foreign letter as foreign lost
+            # the published check for it (reviews, 2026-12-27). Worked out ONCE for a card,
+            # here: asked of every pair it made a save of thousands read each text thousands
+            # of times.
             txt = s.content or s.title
-            return _words(txt), _distinctive(txt), frozenset(s.keywords or [])
+            words = _words(txt)
+            runs = _OTHER_SCRIPT.findall(txt.lower())
+            whole = None if words else " ".join(txt.lower().split())
+            # Keywords without the space round them: a save keeps them so now, and a card an
+            # earlier version wrote holds them as typed. Typed "deploy " both times, the card
+            # was stored twice where the published version saw a copy.
+            kws = frozenset(k.strip() if isinstance(k, str) else k for k in (s.keywords or []))
+            return words, _distinctive(txt), kws, (" ".join(runs), whole, frozenset(runs))
         existing = [(_feat(s), s) for s in self.store.all_signals()
                     if s.is_fact and s.is_current and s.title != _SUMMARY_TITLE]
-        kept, self._changed = [], {}
+        kept, self._changed, threshold = [], {}, self.dedup_threshold
         for s in signals:
             if s.is_fact:
-                w, d, k = _feat(s)
+                w, d, k, o = _feat(s)
                 copy = None
-                for (ew, ed, ek), old in existing:
-                    if not (_jaccard(w, ew) >= self.dedup_threshold and d == ed
-                            and (k <= ek or ek <= k)):         # compatible entities (subset), not a clash
+                for (ew, ed, ek, eo), old in existing:
+                    # Three independent tests, the cheapest first, written out here: this line
+                    # runs once for every pair of cards, twelve million times for a save of
+                    # five thousand.
+                    if d != ed or not (k <= ek or ek <= k):    # compatible entities (subset), not a clash
+                        continue
+                    if o[0] != eo[0]:
+                        # They differ in what another script says: never a copy. A CHANGE, and
+                        # offered as one, if they are alike in the rest (the Latin words and
+                        # the other script's runs counted together): "The owner is 王伟" then
+                        # "The owner is 李娜". The published check read the Latin words alone
+                        # and dropped that second card as a repeat.
+                        # Offered, too, wherever the published check offered it (the Latin
+                        # words alone alike, and a detail of them changed).
+                        if old.signal_id and not (w.isdisjoint(ew) and o[2].isdisjoint(eo[2])):
+                            both, either = len(w & ew), len(w | ew)
+                            if (both + len(o[2] & eo[2]) >= threshold * (either + len(o[2] | eo[2]))
+                                    or (both and both >= threshold * either
+                                        and _detail_changed(s.content or s.title, old.content or old.title))):
+                                self._changed.setdefault(id(s), []).append(old)
+                        continue
+                    if w and ew:
+                        if len(w & ew) / len(w | ew) < threshold:
+                            continue
+                    elif w or ew or o[1] != eo[1]:             # no Latin words: only the same text
                         continue
                     if _detail_changed(s.content or s.title, old.content or old.title):
                         if old.signal_id:                      # a stored card, not one from this batch
@@ -877,7 +815,7 @@ class DumbMemory:
                     if not self._pin_existing(s, copy) and copy.signal_id:
                         self._already.append(copy)             # so "stored: 0" names what it found
                     continue
-                existing.append(((w, d, k), s))
+                existing.append(((w, d, k, o), s))
             kept.append(s)
         return kept
 
@@ -901,13 +839,28 @@ class DumbMemory:
         clean. If the hot tier is now over cap, returns a 'please_summarise' instruction."""
         self._session["writes"] += 1
         self._pin_carried, self._pin_applied, self._already, self._revived = [], [], [], []
+        self._pin_dropped = []
         built, supersedes, sup_ids = [], [], set()
+        if isinstance(signals, str):                       # some hosts hand a list over as its JSON text
+            try:
+                signals = json.loads(signals)
+            except ValueError:
+                signals = [signals]
+        if not isinstance(signals, (list, tuple)):         # one card, sent without its list
+            signals = [] if signals is None else [signals]
         # CREDENTIAL GUARD — enforced, not merely instructed. Runs before anything is built or
         # written, so a secret never reaches the store, the embedder, or the JSON file on disk.
-        signals, redacted = self._scrub(signals)
+        # One card that cannot be read is named in the reply and the others are still stored.
+        signals, redacted, unread = self._scrub(signals)
+        empty = []
         for d in signals:
-            s = self._to_signal(d)
+            try:
+                s = self._to_signal(d)
+            except Exception:                              # whatever it was, it is not a card
+                unread.append(d)
+                continue
             if s is None:
+                empty.append(d)                            # a fact with no content: said below
                 continue
             built.append(s)
             sup = d.get("supersedes") if isinstance(d, dict) else None
@@ -939,6 +892,12 @@ class DumbMemory:
             supersedes + [(new, [old.signal_id]) for new, old in self._revived], {id(s) for s in kept})
         self._stores_since_recall += 1
         result = {"stored": len(kept)}
+        aside = getattr(self.store, "set_aside", None)
+        if aside and aside.get("copy") != self._aside_told:
+            # Said on the save that wrote over the file, not left for the next briefing.
+            self._aside_told = aside["copy"]
+            result["memory_file"] = (f"The memory file {aside['why']}. A copy of it as it stood is "
+                                     f"at {aside['copy']}. Tell the user.")
         unseen = self._unconsulted()
         if self._stores_since_recall >= _IMBALANCE_AFTER and unseen:
             n = len(unseen)
@@ -963,7 +922,9 @@ class DumbMemory:
         unlabelled = [{"id": s.signal_id, "title": s.title, "missing": _missing_labels(s)}
                       for s in kept if _missing_labels(s)]
         if unlabelled:
-            result["unlabelled"] = unlabelled
+            result["unlabelled"] = unlabelled[:_UNLABELLED_NAMED]
+            if len(unlabelled) > _UNLABELLED_NAMED:        # 400 of them made a reply of 60,000 bytes
+                result["unlabelled_more"] = len(unlabelled) - _UNLABELLED_NAMED
             result["unlabelled_note"] = (
                 "Every fact needs two labels: volatility (what it depends on: invariant | decision "
                 "| external) and basis (how you know it: seen = you observed it, told = the user or "
@@ -1015,6 +976,48 @@ class DumbMemory:
                 "with part of it replaced, added, removed, reordered or negated. If the new card "
                 "replaces it, store it again with supersedes:[id]; if both are true, leave them.")
         self._changed = {}
+        if empty:
+            # A fact with its text under another name (or none) was skipped and the reply was a
+            # bare "stored: 0" (review, 2026-12-26).
+            result["no_content"] = [{"title": str(d.get("title") or "(no title)")[:80]}
+                                    for d in empty[:_ALREADY_NAMED] if isinstance(d, dict)]
+            if len(empty) > _ALREADY_NAMED:
+                result["no_content_more"] = len(empty) - _ALREADY_NAMED
+            result["no_content_note"] = (
+                "Not stored: a fact needs its text in 'content'. Send these again with the "
+                "fact's own words in 'content'.")
+        if unread:
+            def sent(d) -> str:
+                # Named by its title, read with the same care as the card: a title nested a
+                # thousand deep failed the whole save from here, after the card was set aside.
+                try:
+                    return _redact_secrets(_text_of(d.get("title") if isinstance(d, dict) else d)[:80])[0] or "(nothing)"
+                except Exception:
+                    return "(a card that could not be read)"
+            result["not_read"] = [{"sent": sent(d)} for d in unread[:_ALREADY_NAMED]]
+            if len(unread) > _ALREADY_NAMED:
+                result["not_read_more"] = len(unread) - _ALREADY_NAMED
+            result["not_read_note"] = (
+                "Not stored: these could not be read as cards. A card is an object with kind, "
+                "title and content (text). The other cards in this call were handled as usual.")
+        long_ones = [s for s in kept if s.is_fact and _word_count(s.content) > _LONG_CARD_WORDS]
+        if long_ones:
+            # Said here, where the assistant is already reading, and never by refusing or
+            # cutting: the card is stored whole. The split is the assistant's to make; this
+            # server has no model to make it with.
+            result["long_cards"] = [{"id": s.signal_id, "title": s.title, "words": _word_count(s.content),
+                                     **({"pinned": True} if self.is_pinned(s) else {})}
+                                    for s in long_ones[:_ALREADY_NAMED]]
+            if len(long_ones) > _ALREADY_NAMED:
+                result["long_cards_more"] = len(long_ones) - _ALREADY_NAMED
+            result["long_cards_note"] = (
+                f"Stored whole. These are over {_LONG_CARD_WORDS} words. A card is matched, replaced "
+                "and handed over as one unit, so one that holds several points is harder to find "
+                "by any one of them and cannot be updated a point at a time. If one of these holds "
+                "more than one point, store each point as its own card, in the same call, each with "
+                "supersedes:[that id]" + (" and pinned:true" if any(self.is_pinned(s) for s in long_ones) else "")
+                + ". The long card is kept as the older version. If it is one point told at "
+                "length, leave it.")
         if sifted.dropped:
             # The last save that stored nothing without saying why.
             result["not_stored"] = [{"title": d.signal.title, "importance": round(float(d.signal.importance_base or 0.0), 2)}
@@ -1048,6 +1051,11 @@ class DumbMemory:
                 "Memory already holds this, so nothing was stored or changed. To change the fact, "
                 "store the new text with supersedes:[id]. To make it a standing rule, store it "
                 "with pinned:true.")
+        if self._pin_dropped:
+            result["pin_not_kept"] = self._pin_dropped
+            result["pin_not_kept_note"] = (
+                "The card named under 'names' was a standing rule, and this card is NOT one: 'why' "
+                "says what happened. If it should always apply, store it again with pinned:true.")
         if self._pin_carried:
             # Said in the reply, where the assistant is already reading: it did not ask for a pin
             # on the new card, so it has to be told there is one and how to take it off.
@@ -1155,7 +1163,12 @@ class DumbMemory:
         (before_you_start / get): full text would take the first reply from ~3,700 to ~9,300
         chars on this repo's own store, and a reply that long is how setup got skipped."""
         pinned = [x for x in self._hot() if self.is_pinned(x) and x.is_current and x.title]
-        return {"rules": [{"id": x.signal_id, "title": x.title} for x in pinned[:_ORIENT_RULES_MAX]],
+        # A behaviour note's title is kept whole, whatever its length, and this list rides on the
+        # first reply of ANY tool: with one pinned note titled in 70,000 characters, the first
+        # get of a session was 73,000 characters long and had room for one card of the two asked
+        # for. A name is 120 characters of the title; the card is one call away.
+        return {"rules": [{"id": x.signal_id, "title": x.title if len(x.title) <= 120 else x.title[:117] + "..."}
+                          for x in pinned[:_ORIENT_RULES_MAX]],
                 "more": max(0, len(pinned) - _ORIENT_RULES_MAX)}
 
     def relabel(self, ids, volatility: Optional[str] = None, basis: Optional[str] = None) -> dict:
@@ -1166,10 +1179,19 @@ class DumbMemory:
         cards take no labels. Returns {relabelled, skipped, unknown, rejected, unlabelled_remaining}."""
         from signal_engine.signal import BASES, VOLATILITIES, normalise_basis, normalise_volatility
         rejected = {}
+
+        def label(value):
+            # A label is one word. Anything else sent in its place is read as text, and said
+            # back in brief: it used to be an error, or the whole of what was sent.
+            return value if value is None or isinstance(value, str) else _text_of(value)
+
+        def said(value) -> str:
+            return repr(_redact_secrets(value[:60])[0] + ("…" if len(value) > 60 else ""))
+        volatility, basis = label(volatility), label(basis)
         if volatility is not None and normalise_volatility(volatility) is None:
-            rejected["volatility"] = f"{volatility!r} is not one of {list(VOLATILITIES)}"
+            rejected["volatility"] = f"{said(volatility)} is not one of {list(VOLATILITIES)}"
         if basis is not None and normalise_basis(basis) is None:
-            rejected["basis"] = f"{basis!r} is not one of {list(BASES)}"
+            rejected["basis"] = f"{said(basis)} is not one of {list(BASES)}"
         want_v, want_b = normalise_volatility(volatility), normalise_basis(basis)
         by_id = {s.signal_id: s for s in self.store.all_signals()}
         changed, skipped, unknown = [], [], []
@@ -1197,28 +1219,43 @@ class DumbMemory:
                 "rejected": rejected, "unlabelled_remaining": remaining}
 
     def _scrub(self, signals):
-        """Strip credentials from incoming signals. Returns (clean_signals, report).
+        """Take in what was sent: returns (cards in plain form, what the guard found, what could
+        not be read as a card).
 
-        Scans EVERY string a signal carries, whatever its field is called (``_redact_any``), and
-        the text of a Signal object handed over by the Python API. Redacts rather than refusing,
-        so the useful fact around the secret survives — a refused card loses "deploy with railway
-        up" along with the token. The report names what was found per card so the agent can tell
-        the user."""
-        out, report = [], []
+        Each card is read by the key guard AS IT WAS SENT (``_redact_any``: every string,
+        however deep, and anything held under a key that names a secret), then put into plain
+        form (``_plain_card``), and what that made into text is read again as text. Redacts rather
+        than refusing, so the useful fact around the secret survives: a refused card loses
+        "deploy with railway up" along with the token. One card that cannot be taken in (an
+        object nested a thousand deep, say) is set aside and the others go on."""
+        out, report, unread = [], [], []
         for d in signals:
-            if isinstance(d, Signal):
-                hits = self._scrub_signal(d)
-                title = d.title
-            elif isinstance(d, dict):
-                d, hits = _redact_any(d)
-                title = d.get("title", "")
-            else:
-                out.append(d)
+            try:
+                if isinstance(d, Signal):
+                    hits, title = self._scrub_signal(d), d.title
+                elif isinstance(d, dict):
+                    sent, hits = _redact_any(d)
+                    d = _plain_card(sent)
+                    for field, value in d.items():
+                        # Read again only what was MADE into text here. A field that was text
+                        # already has been read once, and reading every card twice doubled
+                        # the cost of a save.
+                        was = sent.get(field)
+                        if (was.strip() == value) if (isinstance(was, str) and isinstance(value, str)) else (was == value):
+                            continue
+                        d[field], more = _redact_any(value)
+                        hits = hits + more
+                    title = d.get("title", "")
+                else:
+                    unread.append(d)
+                    continue
+            except Exception:                              # whatever it was, it is not a card
+                unread.append(d)
                 continue
             if hits:
                 report.append({"title": str(title or "")[:60], "found": sorted(set(hits))})
             out.append(d)
-        return out, report
+        return out, report, unread
 
     _LINK_FIELDS = ("kind", "signal_id", "superseded_by", "source_ids")   # structure, never text
 
@@ -1249,6 +1286,10 @@ class DumbMemory:
         if getattr(old, "pinned", False) and not getattr(old, "no_pin", False):
             return False                                   # already a standing rule
         old.pinned, old.no_pin = True, False
+        if getattr(old, "retired", False):
+            # A standing rule is never retired. Pinned where it lay, a retired card answered
+            # "pinned" and then appeared in no briefing and no recall (review, 2026-12-26).
+            old.retired = False
         self._pin_applied.append((old, bool(old.signal_id)))
         return True
 
@@ -1329,24 +1370,49 @@ class DumbMemory:
         if not supersedes:
             return 0
         by_id = {s.signal_id: s for s in self.store.all_signals()}
-        changed = []
+        changed, replaced_now = [], set()
         for new_sig, old_ids in supersedes:
             if id(new_sig) not in kept_ids:
                 continue
             for oid in old_ids:
                 old = by_id.get(oid)
+                if old is not None and old.title in (_SUMMARY_TITLE, _CONTEXT_TITLE):
+                    continue                                   # a summary or an agent profile is not a card to replace
                 if old is not None and old.signal_id != new_sig.signal_id and old.is_current:
+                    was_rule = self.is_pinned(old)             # asked before it stops being current
                     old.superseded_by = new_sig.signal_id
                     changed.append(old)
+                    replaced_now.add(oid)
                     if self._carry_pin(old, new_sig):
                         changed.append(new_sig)
+                    elif was_rule and not self.is_pinned(new_sig):
+                        # A rule that was a rule by its importance, replaced by a card that scores
+                        # lower: it left the briefing without a word.
+                        self._pin_dropped.append({"id": new_sig.signal_id, "names": oid,
+                                                  "why": "the card it replaces was a standing rule by its "
+                                                         "importance, and this one scores lower"})
+                elif old is not None and oid in replaced_now and self._carry_pin(old, new_sig):
+                    # One card split into several in one call: each part names the card it came
+                    # from. The first takes its place; the rest are parts of the same rule, so
+                    # a hand-set pin goes to them as well.
+                    changed.append(new_sig)
+                elif (old is not None and not old.is_current and getattr(old, "pinned", False)
+                      and not getattr(old, "no_pin", False) and not getattr(new_sig, "pinned", False)
+                      and by_id.get(old.superseded_by) is not None and self.is_pinned(by_id[old.superseded_by])):
+                    # Named in a LATER call: the rule already has its replacement, and that card
+                    # has the pin (if it has since been unpinned there is nothing to say). This
+                    # one gets none, and the reply says so: a split over two calls lost the pin
+                    # on its second part without a word.
+                    self._pin_dropped.append({"id": new_sig.signal_id, "names": oid,
+                                              "replaced_by": old.superseded_by,
+                                              "why": "the rule already has its replacement, which has the pin"})
         if changed:
             if hasattr(self.store, "update_many"):
                 self.store.update_many(changed)
             else:
                 for s in changed:
                     self.store.update(s)
-        return len(changed)
+        return len(replaced_now)                           # cards replaced, not cards written
 
     def _salient_tokens(self, s: Signal):
         toks = self._tok_cache.get(s.signal_id)
@@ -1365,11 +1431,32 @@ class DumbMemory:
         if not self.embedder or self._embed_failed:
             return None
         try:
-            return self.embedder.embed(list(texts))
+            # Half an emoji (a lone surrogate) cannot be given to the model: it failed, and one
+            # such card switched matching by meaning off for every session on the project.
+            vectors = self.embedder.embed([t.encode("utf-8", "replace").decode("utf-8") for t in texts])
+            self._embed_ok = True
+            return vectors
         except Exception as exc:                           # model download / load / runtime failure
             self._embed_failed = f"{type(exc).__name__}: {exc}"[:200]
             self._emb_cache.clear()                        # partial vectors are not comparable
+            self._piece_cache.clear()
             return None
+
+    def _check_search(self) -> None:
+        """Find out whether matching by meaning can work BEFORE a reply says which search runs.
+        The model loads at its first use. Until then an install whose model was never saved said
+        "hybrid" in guidance and stats and offered the settings that only act with it; after the
+        first search all three changed (review, 2026-12-26). The first fix loaded the model to
+        find out, which made the first call of every session take seven seconds and 850 MB. The
+        second asked the embedder whether its model was saved and believed a "no", which
+        switched full search off for a model kept anywhere the question did not look (reviews,
+        2026-12-27). So: an embedder that says its model is there is believed, and nothing is
+        loaded; one that cannot say so is tried with one short text, as before."""
+        if not self.embedder or self._embed_failed or self._embed_ok:
+            return
+        saved = getattr(self.embedder, "saved", None)
+        if not (callable(saved) and saved()):
+            self._embed(["ready"])
 
     def _ensure_emb(self, sigs) -> None:
         need = [s for s in sigs if s.signal_id not in self._emb_cache]
@@ -1379,6 +1466,103 @@ class DumbMemory:
                 return
             for s, v in zip(need, vecs):
                 self._emb_cache[s.signal_id] = v
+
+    def _question_vector(self, query: str):
+        """The question as the model sees it, or None with matching by meaning off."""
+        if not self.embedder or self._embed_failed:
+            return None
+        if self._asked[0] != query:
+            q = self._embed([query])
+            self._asked = (query, q[0] if q else None)
+        return self._asked[1]
+
+    @staticmethod
+    def _body(s: Signal) -> str:
+        """What a card says. A fact says it in its content. A behaviour note has no content: it
+        says it in the text it was saved with and in its fields."""
+        if s.is_fact:
+            return s.content or ""
+        said = [str(getattr(s, f, None) or "").strip()
+                for f in ("description",) + tuple(Signal._BEHAVIOURAL_FIELDS)]
+        return " ".join(dict.fromkeys(t for t in said if t))
+
+    @classmethod
+    def _pieces(cls, s: Signal) -> list:
+        """The sentences a long card is read in besides the whole. Empty for a card short enough
+        for one vector to cover, and for a card of one sentence."""
+        if not _PIECE_LIMIT or _word_count(cls._body(s)) <= _SENTENCE_CARD_WORDS:
+            return []
+        parts, held = [], ""
+        for sentence in _SENTENCE_END.split(cls._body(s)):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            held = f"{held} {sentence}".strip()
+            # Long enough to stand alone. Text written without spaces (Japanese, Chinese) has no
+            # words to count, so it goes by length.
+            if len(held.split()) >= _PIECE_MIN_WORDS or (" " not in held and len(held) >= 12):
+                parts.append(held)
+                held = ""
+        if held:                                           # a short last sentence joins the one before
+            if parts:
+                parts[-1] = f"{parts[-1]} {held}"
+            else:
+                parts.append(held)
+        cut = []
+        for part in parts:
+            words = part.split()
+            if len(words) <= _PIECE_MAX_WORDS:
+                cut.append(part)
+                continue
+            for start in range(0, len(words), _PIECE_STEP):
+                cut.append(" ".join(words[start:start + _PIECE_WINDOW]))
+                if start + _PIECE_WINDOW >= len(words):
+                    break
+        if len(cut) < 2:
+            return []
+        if len(cut) > _PIECE_LIMIT:
+            group = -(-len(cut) // _PIECE_LIMIT)
+            cut = [" ".join(cut[i:i + group]) for i in range(0, len(cut), group)]
+        return cut
+
+    def _ensure_pieces(self, sigs) -> None:
+        """Read these cards a sentence at a time, once."""
+        texts, whose = [], []
+        for s in sigs:
+            if s.signal_id in self._piece_cache:
+                continue
+            parts = self._pieces(s)
+            if self._sentences_read + len(texts) + len(parts) > _SENTENCE_BUDGET:
+                continue                                   # the session's allowance is spent: not read, not marked
+            self._piece_cache[s.signal_id] = []
+            for part in parts:
+                texts.append(part)
+                whose.append((s.signal_id, part))
+        self._sentences_read += len(texts)
+        if not texts:
+            return
+        vecs = self._embed(texts)
+        if vecs is None:
+            return
+        for (sid, part), v in zip(whose, vecs):
+            self._piece_cache[sid].append((part, array("f", v)))     # a quarter of the memory of a list
+        # A sentence costs as much memory as a card. Without a limit a long session on a store of
+        # long cards would end up holding every sentence of every one.
+        keep = {s.signal_id for s in sigs}
+        for sid in [k for k in self._piece_cache if k not in keep]:
+            if len(self._piece_cache) <= _SENTENCE_CARDS_HELD:
+                break
+            del self._piece_cache[sid]
+
+    def _best_sentence(self, qv, s: Signal):
+        """(score, sentence) of the sentence of this card closest to the question; (0.0, "") for
+        a card of one sentence."""
+        best = (0.0, "")
+        for part, v in self._piece_cache.get(s.signal_id, ()):
+            score = _cosine(qv, v)
+            if score > best[0]:
+                best = (score, part)
+        return best
 
     def _meaning_text(self, s: Signal) -> str:
         """What the embedding model is given for a card. A normal card is its ``_embed_text``
@@ -1452,15 +1636,25 @@ class DumbMemory:
         corrected — re-generating its text from the current cards instead of leaving it stale.
         The credential guard applies here as it does to a card: a summary is written by the agent
         and lands in the same file."""
-        found = []
-        if isinstance(text, str):
-            text, found = _redact_secrets(text)
+        # A summary is text. A number sent as one was written as a number, and every recall,
+        # briefing and save on that project then failed (review, 2026-12-27).
+        try:
+            text, found = _redact_any(text)                # as it was sent: a structure is read as one
+            text, more = _redact_secrets(_text_of(text).strip())
+            found += more
+        except Exception:                                  # nested past reading: no text
+            text, found = "", []
         if keywords:
-            keywords, f = _redact_any(list(keywords))
+            keywords, f = _redact_any(_list_of(keywords))
             found += f
         guard = _guard_note(found)
         by_id = {s.signal_id: s for s in self.store.all_signals()}
-        batch = [by_id[i] for i in source_ids if i in by_id]
+        # The ids a summary keeps are the ids of cards memory holds. Anything else sent in
+        # their place was stored as it came, whatever it was.
+        source_ids = [i for i in _list_of(source_ids) if i in by_id]
+        batch = [by_id[i] for i in source_ids]
+        if not text:
+            return {"archived": 0, "not_stored": "A summary needs its text: nothing was folded.", **guard}
         # A pin means "keep this to hand". The memory never names a pinned card in a fold request,
         # and it does not fold one it is handed either: a rule folded by mistake left the standing
         # rules without a word.
@@ -1545,8 +1739,13 @@ class DumbMemory:
     def _embed_text(s: Signal) -> str:
         """What we embed a card by: its content PLUS its keywords/title metadata. For a summary
         index card this folds the union of its cards' keywords into the routable vector, so a precise
-        query surfaces the right summary — and its source_ids then drill straight to the exact card."""
-        return " ".join(filter(None, [s.content or s.title, s.title, " ".join(s.keywords or [])]))
+        query surfaces the right summary — and its source_ids then drill straight to the exact card.
+
+        A behaviour note has no content: what it says is in the text it was saved with and in its
+        fields. Those were left out here, so a question put in the note's own words found nothing
+        (review, 2026-12-26)."""
+        return " ".join(filter(None, [DumbMemory._body(s) or s.title, s.title,
+                                      " ".join(str(k) for k in (s.keywords or []))]))
 
     def _ensure_idf(self):
         """IDF over the whole store (lazy, cached): rare tokens (entities like 'translation',
@@ -1590,12 +1789,19 @@ class DumbMemory:
                 pass
         return 10 ** 9
 
-    def _time_key(self, s: Signal):
-        """A sortable timeline key: cards with a parsed date come first, in date order; undated cards
-        follow in insertion order. So sorting a set of event cards reconstructs their chronology."""
-        d = _parse_date(s.content or s.title)
-        idx = self._seq_index(s)
-        return (0, d, idx) if d else (1, (9999, 12, 31), idx)
+    def _span(self, s: Signal):
+        """(first, last): the first and the last day a card's date can be. From its text, else
+        from its title. A card that gives no date happened, at the latest, on the day it was
+        saved (``_saved_by``: that day as it can be anywhere, one later than its stamp): that is
+        all its saving says, so it goes before a card dated after that day and is otherwise
+        left where it was saved. (It was first placed ON the day it was saved, which sent
+        every such card of a history written up in one sitting to the end.)"""
+        return _date_span(self._body(s)) or _date_span(s.title) or ((0, 0, 0), _saved_by(s) or (9999, 12, 31))
+
+    def _in_time_order(self, cards):
+        """``cards`` as a timeline: what the texts say first, then the order they were saved in
+        (``dates._time_order``)."""
+        return [cards[i] for i in _time_order([self._span(s) + (self._seq_index(s),) for s in cards])]
 
     def _entities_of(self, s: Signal):
         e = self._ent_cache.get(s.signal_id)
@@ -1618,8 +1824,7 @@ class DumbMemory:
         qv = None
         if self.embedder and not self._embed_failed:
             self._ensure_emb(signals)
-            q = self._embed([query])
-            qv = q[0] if q else None                       # None -> the embedder died; keyword-only
+            qv = self._question_vector(query)              # None -> the embedder died; keyword-only
         idf = self._ensure_idf() if self.lex_weight else {}
         q_tokens = _tokens(query)
         denom = sum(idf.get(t, 0.0) for t in q_tokens) or 1.0    # normalise: fraction of query's mass
@@ -1649,7 +1854,16 @@ class DumbMemory:
                                        # answer — but stays retrievable (history / "what did I use before")
             return total
 
-        return sorted(signals, key=score, reverse=True)
+        # A tie goes to the card whose TITLE or KEYWORDS hold the question's words. Without meaning
+        # every card that mentions a word scores alike, ties kept the order the cards were saved
+        # in, and with 30 cards mentioning "staging" the card titled "Staging" fell off the
+        # shortlist and could not come back at any limit (review, 2026-12-26). No score changes.
+        units = _bar_words(query)
+
+        def titled(s):
+            return len(units & self._bar_card(s)["topic_all"]) if units else 0
+
+        return sorted(signals, key=lambda s: (score(s), titled(s)), reverse=True)
 
     def _bar_card(self, s: Signal) -> dict:
         """What the relevance bar reads off one card, cached: the words of its TITLE, each KEYWORD
@@ -1703,8 +1917,7 @@ class DumbMemory:
         qv = None
         if self.embedder and not self._embed_failed:
             self._ensure_emb(signals)
-            q = self._embed([query])
-            qv = q[0] if q else None
+            qv = self._question_vector(query)
         units = _bar_words(query) | _orphan_entities(query)
         hot = self._hot()
         common = set()
@@ -1744,7 +1957,10 @@ class DumbMemory:
             if strong or cos >= self.relevance_floor:
                 relevant = True
             elif backed:
-                relevant = lex >= self.relevance_coverage and cos >= support
+                # A word has to be shared, whatever the coverage setting: at relevance_coverage 0
+                # this read "meaning at two thirds of the floor passes", and "ok" got a card
+                # "about your query" (review, 2026-12-26).
+                relevant = lex > 0 and lex >= self.relevance_coverage and cos >= support
             else:
                 relevant = ((about >= 1 and lex >= self.relevance_coverage)
                             or lex >= max(self.relevance_coverage, _BAR_KEYWORD_ONLY))
@@ -1821,7 +2037,7 @@ class DumbMemory:
         full_hot = self._hot()
         hot = self._narrow(query, full_hot)
         if wants_ordering(query):
-            hot = sorted(hot, key=self._time_key)          # time-ordered for "what order / timeline"
+            hot = self._in_time_order(hot)                 # time-ordered for "what order / timeline"
         # Narrow summaries the same way as hot: over a long-running session the summary index grows,
         # and handing the agent EVERY summary manifest is a context blob that scales without bound.
         # Return the top-k most relevant (by the hybrid ranker); the agent drills the ones that fit.
@@ -1850,55 +2066,302 @@ class DumbMemory:
                                 "If a summary is 'stale' (a fact inside it changed), drill it and "
                                 "refresh via store_summary(text, source_ids, summary_id).")}
 
-    def drill(self, summary_id: str) -> dict:
+    def _rows_that_fit(self, reply, n: int, reply_room: Optional[int]) -> int:
+        """How many of ``n`` rows ``reply(n)`` can carry inside ``reply_room`` bytes (all of them
+        when no room is given, as from Python). At least one. Found by halving, so 800 rows
+        take ten replies to place and not 800."""
+        if reply_room is None or n <= 1 or self._reply_bytes(reply(n)) <= reply_room:
+            return n
+        fits, over = 1, n                                  # ``fits`` rows are sent; ``over`` are too many
+        while over - fits > 1:
+            mid = (fits + over) // 2
+            if self._reply_bytes(reply(mid)) <= reply_room:
+                fits = mid
+            else:
+                over = mid
+        return fits
+
+    def drill(self, summary_id: str, reply_room: Optional[int] = None) -> dict:
         summ = next((s for s in self._summaries() if s.signal_id == summary_id), None)
         if not summ:
             return {"cards": []}
         by_id = {s.signal_id: s for s in self.store.all_signals()}
-        cards = [by_id[i] for i in (summ.source_ids or []) if i in by_id]
-        return {"cards": [_manifest(s) for s in cards]}
+        rows = [_manifest(by_id[i]) for i in (summ.source_ids or []) if i in by_id]
 
-    def _card_text(self, s: Signal) -> str:
+        def reply(n) -> dict:
+            return {"cards": rows[:n],
+                    **({"not_shown": len(rows) - n,
+                        "note": (f"{len(rows) - n} more cards under this summary do not fit in one "
+                                 "reply: list(include_archived=true, offset=...) pages through "
+                                 "every archived card.")} if n < len(rows) else {})}
+
+        return reply(self._rows_that_fit(reply, len(rows), reply_room))
+
+    @staticmethod
+    def _context(s: Signal) -> str:
+        """A card as its reader sees it. A fact is its content. A behaviour note is its fields AND
+        the text it was saved with: that text was kept on disk and never shown, so a note saved
+        as {content, tool_choice} came back as the tool choice alone (found by review,
+        2026-12-26). A note with no such text reads exactly as it did."""
+        from signal_engine.signal import signal_to_context
+        ctx = signal_to_context(s)
+        if s.is_fact:
+            return ctx
+        said = (s.description or "").strip()
+        fields = [(getattr(s, f, None) or "").strip() for f in Signal._BEHAVIOURAL_FIELDS]
+        head = f"[behaviour] {s.title}: "
+        at = ctx.find(head)
+        if not said or said in fields or at < 0:
+            return ctx
+        return ctx[:at + len(head)] + said + "; " + ctx[at + len(head):]
+
+    def _card_text(self, s: Signal, own_limit: Optional[int] = None) -> str:
         """The readable content of one card. A volatile (decision/external) fact is prefixed with a
         'verify before acting' note so the agent hedges instead of asserting;
         signal_to_context itself is untouched (it is shared with other callers, whose signals
         carry no volatility -> no marker there). Shared by get() and recall() so the one-call and
-        two-call read paths never drift apart."""
-        from signal_engine.signal import signal_to_context
-        ctx = signal_to_context(s)
+        two-call read paths never drift apart.
+
+        ``own_limit`` shortens the card's OWN words to about that many characters. Its warning and
+        its date are never counted against the limit and never cut: a shortened card that is mostly
+        warning tells the reader nothing about the card."""
+        made = self._text_made
+        if made is not None and (s.signal_id, own_limit) in made:
+            return made[(s.signal_id, own_limit)]
+        ctx = self._context(s)
+        if own_limit is not None:
+            marks, own = self._marks_and_own_words(s, ctx)
+            ctx = marks + _snip(own, own_limit)
         note = _verify_note(s)
-        return f"{note} {ctx}" if note else ctx
+        text = f"{note} {ctx}" if note else ctx
+        if made is not None:
+            made[(s.signal_id, own_limit)] = text
+        return text
 
-    def recall(self, query: str = "", limit: int = 5) -> dict:
-        """ONE-CALL recall: the cards actually about ``query``, WITH their content.
+    @staticmethod
+    def _marks_and_own_words(s: Signal, ctx: str):
+        """Split a rendered card into its marks (the '[older]' flag and the date) and its own words."""
+        marks = "[older] " if ctx.startswith("[older] ") else ""
+        stamp = f"[{s.created_at}] " if getattr(s, "created_at", "") else ""
+        if stamp and ctx.startswith(stamp, len(marks)):
+            marks += stamp
+        return marks, ctx[len(marks):]
 
-        Ranking sorts; it does not judge. So this also applies a RELEVANCE BAR (see ``_relevance``)
-        and reports ``matched``. When nothing clears the bar you get ``matched: false`` and a few
-        cards labelled CLOSEST — never the top of a bad list dressed up as an answer, which is how
-        an agent learns to skim recall results and stop trusting them.
+    # -- one reply, one size ------------------------------------------------------------------
 
-        Three more things it does so the agent does not have to:
-          * AUTO-WIDENS to every card that cleared the bar (up to ``_RECALL_MAX``), rather than
-            cutting at ``limit`` and setting ``more`` for the agent to notice and re-ask;
-          * TRUNCATES content to a snippet once there are more than three cards (full text via
-            ``get(id)``), because a 4,000-token recall is one an agent stops making;
-          * turns a null result into a NEXT STEP ("nothing here about X — store it when you learn
-            it") instead of a dead end.
+    @staticmethod
+    def _reply_bytes(out) -> int:
+        """The size of a reply as the server sends it."""
+        import json
+        return _nbytes(json.dumps(out, ensure_ascii=False))
 
-        ``candidates()`` remains the index view for routing over a large store yourself."""
+    def _excerpt_saves(self, s: Signal) -> bool:
+        """Is an excerpt of this card enough shorter to be worth what it costs the reader?"""
+        return len(self._card_text(s)) - len(self._card_text(s, own_limit=_EXCERPT)) >= _MIN_SAVING
+
+    def _fill(self, card: dict, s: Signal, how, shortened: list) -> None:
+        """Put a card's text on its reply entry: whole, an excerpt of its own words, or its name
+        with the call that returns it. One not sent whole is marked, and listed in ``shortened``
+        with how much is missing: a cut nobody is told about is the fault this replaced."""
+        if not how:
+            card["content"] = self._card_text(s)
+            return
+        own = self._marks_and_own_words(s, self._context(s))[1]
+        if how == "named":
+            card["content"], shown = _NOT_SENT.format(id=s.signal_id), 0
+        else:
+            card["content"] = self._card_text(s, own_limit=_EXCERPT)
+            shown = len(_snip(own, _EXCERPT)) - 1                              # less the "…"
+        card["truncated"] = True                           # the whole card: get([id])
+        card["chars_shown"], card["chars_total"] = shown, len(own)
+        shortened.append({"id": s.signal_id, "title": s.title,
+                          "chars_shown": shown, "chars_total": len(own)})
+
+    @staticmethod
+    def _steps(protected, others, rules=()) -> list:
+        """The order in which card text gives way when a reply is too big, first to last. Each
+        list is given most-worth-keeping first and gives way from its end:
+          1  the cards past the best ones    -> an excerpt of their own words
+          2  the standing rules              -> an excerpt
+          3  the cards past the best ones, beyond the ``_NEXT_BEST`` that follow the best
+                                             -> named, with the call that returns each
+          4  the same cards                  -> left out, and counted in the reply
+          5  the ``_NEXT_BEST``              -> named
+          6  the best cards                  -> an excerpt
+          7  the standing rules              -> named
+          8  the best cards                  -> named
+          9  the ``_NEXT_BEST``, then the rules, then the best but one
+                                             -> left out, and counted
+        A name is not free (about 450 bytes). When every card past the best was named before
+        any was left out, the follow-up call a reply advises returned 80 names and two cards
+        with text for 300 matching cards, and 87 names and no text for 1,000. So the best cards
+        and the twenty after them keep their text until every card past them is down to a
+        count. Leaving those out without naming any was tried too: forty matching cards then
+        came back as thirty-seven, where naming three would have shown them all
+        (reviews, 2026-12-27).
+        A rule is followed, not skimmed, so rules are named only after everything else has given
+        way; the best cards are the likely answer, so they are the last to lose their text. The
+        seventh step is for a reply made mostly of labels: 200 short cards came to 100,000 bytes
+        with nothing in them to shorten. The best card of all is never left out."""
+        near, far = others[:_NEXT_BEST], others[_NEXT_BEST:]
+        return ([("excerpt", x) for x in reversed(others)] + [("excerpt", x) for x in reversed(rules)]
+                + [("named", x) for x in reversed(far)] + [("left out", x) for x in reversed(far)]
+                + [("named", x) for x in reversed(near)] + [("excerpt", x) for x in reversed(protected)]
+                + [("named", x) for x in reversed(rules)] + [("named", x) for x in reversed(protected)]
+                + [("left out", x) for x in reversed(near)] + [("left out", x) for x in reversed(rules)]
+                + [("left out", x) for x in reversed(protected[1:])])
+
+    def _naming_saves(self, s: Signal, now) -> bool:
+        """Is this card's name alone enough shorter than what the reply holds of it now?"""
+        held = self._card_text(s, own_limit=_EXCERPT if now == "excerpt" else None)
+        return len(held) - len(_NOT_SENT.format(id=s.signal_id)) >= _MIN_SAVING
+
+    def _fit(self, render, steps, room: int, keep=()) -> dict:
+        """Every card whole if the FINISHED reply fits ``room`` bytes; otherwise take ``steps``
+        one at a time until it does. ``render(state)`` builds the reply for {card id: "excerpt" |
+        "named" | "left out"}; a card not in ``state`` is whole. A step that would save too
+        little is skipped: a short card stays whole until it has to be left out.
+
+        The steps go a tier at a time, so the last one usually frees more than was needed. What
+        is left over is given back, to the cards most worth keeping first (``keep``): each goes
+        back to whole if the reply still fits with it, or failing that to the fullest form
+        that fits."""
+        self._text_made = {}           # sizing builds the reply many times: each card's text once
+        try:
+            return self._fit_now(render, steps, room, keep)
+        finally:
+            self._text_made = None
+
+    def _held_bytes(self, s: Signal, how) -> int:
+        """About how many bytes a card takes in a reply: whole (None), as an excerpt, as its
+        name, or left out. It steers which steps are taken; the finished reply is what is
+        measured. (Building the whole reply again for every card made the follow-up call a
+        reply itself advises take 10 seconds for 300 matches and a minute for 800.)"""
+        if how == "left out":
+            return 0
+        key = (s.signal_id, how)
+        if key not in self._held:
+            text = (_NOT_SENT.format(id=s.signal_id) if how == "named"
+                    else self._card_text(s, own_limit=_EXCERPT if how == "excerpt" else None))
+            label = _nbytes(json.dumps([s.signal_id, s.title, s.keywords], ensure_ascii=False))
+            self._held[key] = (_ROW_BYTES // 2 + label + _nbytes(json.dumps(text, ensure_ascii=False))
+                               + ((_ROW_BYTES // 2 + label) if how else 0))    # its row under 'shortened'
+        return self._held[key]
+
+    def _fit_now(self, render, steps, room: int, keep=()) -> dict:
+        state = {}
+        out = render(state)
+        size = self._reply_bytes(out)
+        if size <= room:
+            return out
+        self._held = {}
+        held = self._held_bytes
+        owed, i = size - room, 0       # bytes still to free; the next step to look at
+        while True:
+            took = False
+            while i < len(steps) and owed > 0:
+                how, s = steps[i]
+                i += 1
+                now = state.get(s.signal_id)
+                if (now == "left out" or now == how
+                        or (how == "excerpt" and (now or not self._excerpt_saves(s)))
+                        or (how == "named" and not self._naming_saves(s, now))):
+                    continue
+                owed -= held(s, now) - held(s, how)
+                state[s.signal_id] = how
+                took = True
+            if not took:
+                return out                                 # nothing left to take
+            out = render(state)
+            size = self._reply_bytes(out)
+            if size <= room:
+                break
+            owed = size - room
+        # The steps go a tier at a time and by estimate, so more may have been freed than was
+        # needed. Give it back, to the cards most worth keeping first: whole if there is room,
+        # else the fullest form there is room for. What is given back is chosen by estimate and
+        # then MEASURED: if the reply came out too big, the longest run of what was given back
+        # that fits is kept (found by halving). A few rounds, since each one leaves a little.
+        fuller = {"left out": ["named", "excerpt", None], "named": ["excerpt", None], "excerpt": [None]}
+        for _ in range(4):
+            spare, base, given, full = room - size, dict(state), [], False
+            for s in keep:
+                was = state.get(s.signal_id)
+                if not was or (was == "left out" and full):
+                    continue                               # once one left-out card will not fit, the rest will not
+                for better in reversed(fuller[was]):
+                    if ((better == "excerpt" and not self._excerpt_saves(s))
+                            or (better == "named" and not self._naming_saves(s, None))):
+                        continue
+                    more = held(s, better) - held(s, was)
+                    if more <= spare:
+                        given.append((s.signal_id, better))
+                        spare -= more
+                        break
+                else:
+                    full = full or was == "left out"
+            if not given:
+                break
+
+            def with_given(n):
+                trial = dict(base)
+                for sid, better in given[:n]:
+                    trial[sid] = better
+                    if better is None:
+                        del trial[sid]
+                return trial
+            fits, over = 0, len(given) + 1                 # ``fits`` of them are known to fit
+            trial = with_given(len(given))
+            again = render(trial)
+            if self._reply_bytes(again) <= room:
+                fits = len(given)
+            else:
+                over = len(given)
+                while over - fits > 1:
+                    mid = (fits + over) // 2
+                    if self._reply_bytes(render(with_given(mid))) <= room:
+                        fits = mid
+                    else:
+                        over = mid
+                trial = with_given(fits)
+                again = render(trial)
+            if not fits:
+                break
+            state, out, size = trial, again, self._reply_bytes(again)
+            if fits < len(given):
+                break                                      # the reply is full
+        return out
+
+    def _recall_plan(self, query: str, limit: int, elsewhere=frozenset()):
+        """Choose the cards ``recall`` answers with. Returns (render, protected, others, also):
+        ``render(state)`` builds the reply (see ``_fit``); ``protected`` are the cards that lose
+        their text last (the best three to hand and the best archived match), ``others`` the
+        rest, best first. A card in ``elsewhere`` is shown on the same reply by the caller (a
+        standing rule in the briefing), so it is left out here; ``also`` holds the ids of those
+        that cleared the bar, for the caller to mark where it shows them (each with the sentence
+        it was found by, when that is how it was found)."""
         self._session["reads"] += 1
         self._stores_since_recall = 0          # reading clears the write/read imbalance nudge
         all_hot = self._hot()
-        hot = self._narrow(query, all_hot)
-        if wants_ordering(query):
-            hot = sorted(hot, key=self._time_key)      # "what order / before / after" -> chronological
         limit = max(0, int(limit))
+        # Best first: what "closest" and "best" mean. EVERY card to hand is ranked and put to the
+        # bar, not a shortlist of them: with a shortlist of 30, recall(limit=40) stopped at 30
+        # whatever matched, a card past it could not come back at any limit, and 'more' counted
+        # only the cards it had looked at (review, 2026-12-26). On the labelled questions the
+        # answers are the same either way; candidates() keeps its shortlist, which is its job.
+        ranked = self._rank(query, all_hot) if query and all_hot else list(all_hot)
+        place = {x.signal_id: i for i, x in enumerate(ranked)}
+        ordered = wants_ordering(query)                # "what order / before / after"
+        hot = self._in_time_order(ranked) if ordered else ranked
+        by_place = lambda x: place.get(x.signal_id, len(place))        # noqa: E731
 
         rel = self._relevance(query, hot, standout=True)
         if query:
             relevant = [x for x in hot if rel.get(x.signal_id, {}).get("relevant")]
         else:
             relevant = hot                              # no query = no bar to clear; this is a browse
+        also = {x.signal_id: None for x in relevant if x.signal_id in elsewhere}
+        relevant = [x for x in relevant if x.signal_id not in elsewhere]
         # ARCHIVED cards are kept for exactly this. Field report 2026-10-02: a summary folded
         # fresh gotchas away and recall then answered "nothing stored" about something that was
         # stored. They are judged by the same bar and come AFTER every active card that cleared it.
@@ -1921,95 +2384,180 @@ class DumbMemory:
             pins = [x for x in all_hot if self.is_pinned(x) and x.is_current]
             if pins:                                    # the rules ARE the answer; nothing else
                 rules = {x.signal_id for x in pins}
-                relevant, from_archive = pins, set()
-        matched = bool(relevant)
+                also = {x.signal_id: None for x in pins if x.signal_id in elsewhere}
+                relevant, from_archive, found = [x for x in pins if x.signal_id not in elsewhere], set(), []
+        # A SECOND LOOK, a sentence at a time (see ``_SENTENCE_ROOM``). Only when nothing passed:
+        # the reply would otherwise be "nothing stored is about this".
+        by_sentence = {}                                # card id -> (score, the sentence)
+        qv = self._question_vector(query) if query and _SENTENCE_ROOM and not (relevant or also) else None
+        if qv is not None:
+            rest = []                                   # the closest long cards, best first
+            for x in ranked:
+                if x.is_current and _word_count(self._body(x)) > _SENTENCE_CARD_WORDS:
+                    rest.append(x)
+                    if len(rest) == _SENTENCE_LOOK:
+                        break
+            self._ensure_pieces(rest)
+            scored = sorted(((self._best_sentence(qv, x), x) for x in rest), key=lambda t: -t[0][0])
+            for (score, sentence), x in scored:
+                if score < self.relevance_floor + _SENTENCE_MARGIN:
+                    break
+                if x.signal_id in elsewhere:
+                    also[x.signal_id] = sentence        # a rule: the caller marks it where it stands
+                elif len(by_sentence) < _SENTENCE_ROOM:
+                    by_sentence[x.signal_id] = (score, sentence)
+        rescued = sorted((x for x in ranked if x.signal_id in by_sentence),
+                         key=lambda x: -by_sentence[x.signal_id][0])
+        matched = bool(relevant or rescued)
 
         if matched:
             room = max(limit, min(len(relevant), _RECALL_MAX))
-            picked = relevant[:room]
+            # When more cleared the bar than fit, the BEST stay, shown in the order asked for. A
+            # "what order" question is shown oldest first, and the plain cut then kept the fifteen
+            # oldest and dropped the newest, however good (found by review, 2026-12-26).
+            active = [x for x in relevant if x.signal_id not in from_archive]
+            best = {x.signal_id for x in sorted(active, key=by_place)[:room]}
+            picked = [x for x in active if x.signal_id in best]
+            picked += [x for x in relevant if x.signal_id in from_archive][:room - len(picked)]
             if from_archive and len(relevant) > room:
                 # A card is folded away on the promise that it can be found again. Archived matches
                 # come last, so a question that many active cards match used to cut every one of
                 # them, however exact (found by a run with 26 near-identical active cards: the
                 # archived card whose title WAS the question never came back). The best few keep
                 # a place; the cards that give way are the weakest active matches.
-                active = [x for x in relevant if x.signal_id not in from_archive]
                 kept = found[:min(_RECALL_ARCHIVE_ROOM, room)]
-                picked = active[:room - len(kept)] + kept
+                best = {x.signal_id for x in sorted(active, key=by_place)[:room - len(kept)]}
+                picked = [x for x in active if x.signal_id in best] + kept
                 picked += [x for x in found[len(kept):]][:room - len(picked)]
             cut = len(relevant) - len(picked)
+            picked += rescued                           # found by one sentence: nothing else passed
+            if ordered:
+                # One timeline. Archived matches used to follow the cards to hand, so an early
+                # event that had been folded away was listed after the latest one (review).
+                picked = self._in_time_order(picked)
         else:
-            picked = hot[:min(limit, _CLOSEST_K)] if limit else []
+            # The closest BY SCORE. For a "what order" question ``hot`` is oldest first, and these
+            # used to be the three oldest cards under the words "closest" (found by review).
+            picked = ranked[:min(limit, _CLOSEST_K)] if limit else []
+            if ordered:                                 # ...and, for such a question, shown in the order they happened
+                picked = self._in_time_order(picked)
             cut = 0
         self._touch(picked)                             # retrieval boosts importance (usage)
 
-        cards = []
-        for rank, x in enumerate(picked):
-            card = _manifest(x)
-            if not matched:
-                # A miss is TITLES ONLY (field report 2026-10-02: three full cards on a miss cost
-                # ~10,000 chars for an answer of "nothing here"). The text is one get() away.
-                card["relevance"] = "closest match only — NOT about your query"
-                cards.append(card)
-                continue
-            text = self._card_text(x)
-            # The top cards are the likely ANSWER, so they are always full text — a truncated "what
-            # command do I run" is one call too many (field report). Only cards past _FULL_TEXT_TOP
-            # are snippeted, and never mid-backtick, so a command survives the cut. A standing rule
-            # is followed, not skimmed, so it gets the longer rule allowance.
-            limit_chars = _RULE_SNIPPET if x.signal_id in rules else _SNIPPET
-            if rank >= _FULL_TEXT_TOP and len(text) > limit_chars:
-                card["content"] = _snip(text, limit_chars)
-                card["truncated"] = True                # full text: get([id])
-            else:
-                card["content"] = text
-            if x.signal_id in rules:
-                card["standing_rule"] = True
-            if x.signal_id in from_archive:
-                card["archived"] = True                 # folded into a summary; still the original
-            if rel.get(x.signal_id, {}).get("stands_out"):
-                card["match"] = ("best match by meaning, a little under the usual bar: "
-                                 "check it answers the question before relying on it")
-            cards.append(card)
+        # Which lose their text last, if the reply is too big: the best three to hand and the
+        # best archived match. That one is here because its title or keywords are the question,
+        # and it used to be the first shortened, behind every weaker card to hand (review).
+        picked_ids = {x.signal_id for x in picked}
+        to_hand = sorted((x for x in picked if x.signal_id not in from_archive), key=by_place)
+        folded = [x for x in found if x.signal_id in picked_ids]
+        protected = to_hand[:_FULL_TEXT_TOP] + folded[:1]
+        others = to_hand[_FULL_TEXT_TOP:] + folded[1:]
+        if not matched:
+            protected, others = [], []                  # a miss carries titles only
 
         summaries = self._summaries()
         if query and len(summaries) > _RECALL_SUMMARY_K:
             summaries = self._rank(query, summaries)[:_RECALL_SUMMARY_K]
         else:
             summaries = summaries[-_RECALL_SUMMARY_K:]
+        summary_manifests = [self._summary_manifest(x) for x in summaries]
+        mode, note = self._rank_mode(query), self._embedder_note()
 
-        if not all_hot:
-            shown = "memory is empty for this scope"
-            instruction = ("Nothing is stored here yet. Tell the user you have no memory of this "
-                           "yet — then store what you learn with store_signals() so the next "
-                           "session does.")
-        elif matched:
-            shown = f"{len(picked)} relevant of {len(all_hot)} cards"
-            instruction = ("These cards are about your query — use them directly. HEED any 'verify "
-                           "before acting' note: that fact may have changed, so hedge and re-check "
-                           "rather than asserting it. The first few cards are always full text; a "
-                           "later card marked truncated has more via get([id]). If the answer still "
-                           "isn't here, drill(summary_id) on a "
-                           "summary for older archived history.")
-        else:
-            shown = (f"NO relevant cards for this query — showing the {len(picked)} closest "
-                     f"of {len(all_hot)}")
-            instruction = ("Nothing stored here is about your query. The titles below are only the "
-                           "closest by ranking — do NOT treat them as an answer or pad a reply with "
-                           "them (get([id]) if one genuinely looks right). Say you don't have it. Then, when you learn the answer, store it "
-                           "with store_signals() so this is not a dead end next time. "
-                           "(drill(summary_id) can still reach archived history.)")
+        def render(state) -> dict:
+            cards, shortened, left_out = [], [], 0
+            for x in picked:
+                if state.get(x.signal_id) == "left out":
+                    left_out += 1                       # too many for one reply: counted below
+                    continue
+                card = _manifest(x)
+                if not matched:
+                    # A miss is TITLES ONLY (field report 2026-10-02: three full cards on a miss
+                    # cost ~10,000 chars for an answer of "nothing here"). The text is one get() away.
+                    card["relevance"] = "closest match only — NOT about your query"
+                    cards.append(card)
+                    continue
+                self._fill(card, x, state.get(x.signal_id), shortened)
+                if x.signal_id in rules:
+                    card["standing_rule"] = True
+                if x.signal_id in from_archive:
+                    card["archived"] = True             # folded into a summary; still the original
+                if rel.get(x.signal_id, {}).get("stands_out"):
+                    card["match"] = ("best match by meaning, a little under the usual bar: "
+                                     "check it answers the question before relying on it")
+                if x.signal_id in by_sentence:
+                    card["match"] = ("found by one sentence of it, shown under 'sentence'. No card "
+                                     "passed as a whole: check this one answers the question "
+                                     "before relying on it")
+                    card["sentence"] = by_sentence[x.signal_id][1]
+                cards.append(card)
+            if not all_hot:
+                shown = "memory is empty for this scope"
+                instruction = ("Nothing is stored here yet. Tell the user you have no memory of this "
+                               "yet — then store what you learn with store_signals() so the next "
+                               "session does.")
+            elif matched:
+                shown = f"{len(cards)} relevant of {len(all_hot)} cards"
+                instruction = ("These cards are about your query — use them directly. HEED any 'verify "
+                               "before acting' note: that fact may have changed, so hedge and re-check "
+                               "rather than asserting it. "
+                               + (_SHORTENED_NOTE.format(n=len(shortened)) if shortened
+                                  else "Every card is here in full. ")
+                               + (f"{cut} more cleared the bar and are not shown: "
+                                  f"recall(query, limit={len(picked) + cut}) returns them too. "
+                                  if cut and not left_out else "")
+                               + (f"{cut + left_out} more cleared the bar and do not fit in one "
+                                  "reply. Ask a narrower question, or page through them with "
+                                  "list(contains=..., offset=...). " if left_out else "")
+                               + "If the answer still isn't here, drill(summary_id) on a "
+                               "summary for older archived history.")
+            else:
+                shown = (f"NO relevant cards for this query — showing the {len(picked)} closest "
+                         f"of {len(all_hot)}")
+                instruction = ("Nothing stored here is about your query. The titles below are only the "
+                               "closest by ranking — do NOT treat them as an answer or pad a reply with "
+                               "them (get([id]) if one genuinely looks right). Say you don't have it. Then, when you learn the answer, store it "
+                               "with store_signals() so this is not a dead end next time. "
+                               "(drill(summary_id) can still reach archived history.)")
+            return {"cards": cards,
+                    "matched": matched,
+                    "shown": shown,
+                    "ranked": mode,
+                    **note,
+                    **({"shortened": shortened} if shortened else {}),
+                    "summaries": summary_manifests,
+                    "more": cut + left_out > 0,
+                    **({"more_count": cut + left_out} if cut + left_out else {}),
+                    **({"more_do_not_fit": True} if left_out else {}),
+                    "instruction": instruction}
 
-        return {"cards": cards,
-                "matched": matched,
-                "shown": shown,
-                "ranked": self._rank_mode(query),
-                **self._embedder_note(),
-                "summaries": [self._summary_manifest(x) for x in summaries],
-                "more": cut > 0,
-                "instruction": instruction}
+        return render, protected, others, also
 
-    def before_you_start(self, doing: str = "", limit: int = 5) -> dict:
+    def recall(self, query: str = "", limit: int = 5, reply_room: Optional[int] = None) -> dict:
+        """ONE-CALL recall: the cards actually about ``query``, WITH their content.
+
+        Ranking sorts; it does not judge. So this also applies a RELEVANCE BAR (see ``_relevance``)
+        and reports ``matched``. When nothing clears the bar you get ``matched: false`` and a few
+        cards labelled CLOSEST — never the top of a bad list dressed up as an answer, which is how
+        an agent learns to skim recall results and stop trusting them.
+
+        Three more things it does so the agent does not have to:
+          * AUTO-WIDENS to every card that cleared the bar (up to ``_RECALL_MAX``), rather than
+            cutting at ``limit`` and setting ``more`` for the agent to notice and re-ask;
+          * sends every card WHOLE. Only when the finished reply would pass ``reply_room`` bytes
+            (``_REPLY_LIMIT`` unless given) does card text give way, the least relevant first,
+            in the order ``_steps`` sets out. Each card not sent whole is listed under
+            ``shortened`` with how much is missing (the whole card is one ``get(id)`` away);
+          * turns a null result into a NEXT STEP ("nothing here about X — store it when you learn
+            it") instead of a dead end.
+
+        ``candidates()`` remains the index view for routing over a large store yourself."""
+        render, protected, others, _ = self._recall_plan(query, limit)
+        return self._fit(render, self._steps(protected, others),
+                         _REPLY_LIMIT if reply_room is None else reply_room,
+                         keep=protected + others)
+
+    def before_you_start(self, doing: str = "", limit: int = 5,
+                         reply_room: Optional[int] = None) -> dict:
         """What you need to know BEFORE doing ``doing`` — named after the moment, not the mechanism.
 
         ``recall`` is a mechanism. An agent picking up a ticket does not think "I should recall"; it
@@ -2020,52 +2568,96 @@ class DumbMemory:
         It is also genuinely more than an alias: starting something needs BOTH halves, which used to
         be two calls plus knowing to make them —
           standing_rules  the pinned staples that always apply ("always use make", "personal commit
-                          email"), regardless of the task;
+                          email"), regardless of the task. EVERY one is here, whole while the reply
+                          has room;
           about_this      what memory holds about this specific piece of work, relevance-barred, so
                           an unrelated store says so instead of padding the answer.
-        """
+        The two share one reply, so they are sized together (see ``_steps``)."""
+        doing = doing if isinstance(doing, str) else _text_of(doing)       # a task is text; none is no task
         pinned = [x for x in self._hot() if self.is_pinned(x) and x.is_current]
-        rules = []
-        for x in pinned[:_RECALL_MAX]:
-            card = _manifest(x)
-            text = self._card_text(x)
-            if len(text) > _RULE_SNIPPET:                  # a rule is followed, not skimmed
-                card["content"] = _snip(text, _RULE_SNIPPET)
-                card["truncated"] = True
-            else:
-                card["content"] = text
-            rules.append(card)
-        found = self.recall(doing, limit=limit) if doing else {"cards": [], "matched": False,
-                                                               "shown": "no task given"}
-        # When nothing clears the bar, about_this is EMPTY rather than echoing closest-matches —
-        # here they would mostly repeat standing_rules back as "closest", which is noise next to a
-        # list the agent must follow anyway.
+        # A rule is followed, not skimmed, so it goes out whole. When the reply cannot hold them
+        # all, the rules that give way first are the ones least to do with the task; with no task
+        # named, the least important, then the oldest. Until 0.1.7 the first fifteen were shown,
+        # cut at 600 characters with nothing said, and a sixteenth was left out (review).
+        if doing and pinned:
+            keep = self._rank(doing, pinned)
+        else:
+            keep = sorted(pinned, key=lambda x: (-self.pin_importance(x), -self._seq_index(x)))
+        # A rule that is also about the task is said once, as a rule, and marked there: sent
+        # twice, eight such rules took the room of every other task card (review).
+        render_task, protected, others, also = (
+            self._recall_plan(doing, limit, elsewhere={x.signal_id for x in pinned})
+            if doing else (None, [], [], set()))
         # Setup that is still outstanding rides on THIS result too. Field report: the four setup
         # calls "look like housekeeping" next to the task briefing, so an agent went straight here
         # and skipped them; the briefing is the one call it reliably makes, so it must say so.
         outstanding = self.action_required()
-        return {"doing": doing,
-                **({"action_required": outstanding} if outstanding else {}),
-                **self._role_check(),
-                "standing_rules": rules,
-                **({"standing_rules_more": len(pinned) - len(rules),
-                    "standing_rules_note": (f"{len(pinned) - len(rules)} more pinned rules are not shown "
-                                            "here. They apply too: list(pinned=true) names them all.")}
-                   if len(pinned) > len(rules) else {}),
-                "about_this": found.get("cards", []) if found.get("matched") else [],
-                "matched": found.get("matched", False),
-                "shown": found.get("shown", ""),
-                "ranked": found.get("ranked", "none"),
-                "summaries": found.get("summaries", []),
-                "instruction": (
-                    ("SETUP IS OUTSTANDING for this scope — do the action_required items before your "
-                     "next answer; they take one call each. " if outstanding else "")
-                    + "standing_rules ALWAYS apply — follow them even when about_this is empty. "
-                    + ("about_this holds what memory knows for this task; use it directly."
-                       if found.get("matched") else
-                       "Nothing stored is about this task, so do not pad your answer with the "
-                       "closest cards. Say so, and store what you learn as you go.")
-                    + " HEED any 'verify before acting' note.")}
+        role_check = self._role_check()
+
+        def render(state) -> dict:
+            shortened, rules = [], []
+            for x in pinned:
+                if state.get(x.signal_id) == "left out":
+                    continue                            # too many rules for one reply: counted below
+                card = _manifest(x)
+                self._fill(card, x, state.get(x.signal_id), shortened)
+                if x.signal_id in also:
+                    card["about_this_task"] = True      # it cleared the bar for ``doing``
+                    if also[x.signal_id]:               # ...by one sentence only: say so, as recall does
+                        card["match"] = ("found by one sentence of it, shown under 'sentence'. No card "
+                                         "passed as a whole: check this rule bears on the task")
+                        card["sentence"] = also[x.signal_id]
+                rules.append(card)
+            found = (render_task(state) if render_task
+                     else {"cards": [], "matched": False, "shown": "no task given"})
+            ok = found.get("matched", False)
+            shortened += found.get("shortened", []) if ok else []
+            more = found.get("more_count", 0) if ok else 0
+            # When nothing clears the bar, about_this is EMPTY rather than echoing closest-matches —
+            # here they would mostly repeat standing_rules back as "closest", which is noise next
+            # to a list the agent must follow anyway.
+            # The task is repeated back in brief. Whole, a description of 44,000 characters took
+            # the room of every rule and card.
+            return {"doing": doing if len(doing) <= _ECHO else doing[:_ECHO] + "…",
+                    **({"action_required": outstanding} if outstanding else {}),
+                    **role_check,
+                    "standing_rules": rules,
+                    **({"standing_rules_more": len(pinned) - len(rules),
+                        "standing_rules_note": (
+                            f"{len(pinned) - len(rules)} more pinned rules do not fit in this reply. "
+                            "They apply too: list(pinned=true) names them all, a page at a time.")}
+                       if len(pinned) > len(rules) else {}),
+                    "about_this": found.get("cards", []) if ok else [],
+                    **({"shortened": shortened} if shortened else {}),
+                    "matched": ok or bool(also),
+                    "shown": (found.get("shown", "") if ok or not also else
+                              f"{len(also)} standing rule{'s' if len(also) != 1 else ''} about this task"),
+                    "ranked": found.get("ranked", "none"),
+                    "summaries": found.get("summaries", []),
+                    **({"more": True, "more_count": more} if more else {}),
+                    "instruction": (
+                        ("SETUP IS OUTSTANDING for this scope — do the action_required items before "
+                         "your next answer; they take one call each. " if outstanding else "")
+                        + "standing_rules ALWAYS apply — follow them even when about_this is empty. "
+                        + (("about_this holds what memory knows for this task; use it directly."
+                            + (" The rules marked about_this_task bear on it too." if also else ""))
+                           if ok else
+                           "The standing_rules marked about_this_task are what memory holds on this "
+                           "task; nothing else stored is about it."
+                           if also else
+                           "Nothing stored is about this task, so do not pad your answer with the "
+                           "closest cards. Say so, and store what you learn as you go.")
+                        + " HEED any 'verify before acting' note."
+                        + (f" {more} more cards about this task are not shown: "
+                           f"recall(<the task>, limit={len(found.get('cards', [])) + more + len(also)}) returns "
+                           "them too." if more and not found.get("more_do_not_fit") else "")
+                        + (f" {more} more cards about this task do not fit in this reply: ask "
+                           "recall a narrower question." if more and found.get("more_do_not_fit") else "")
+                        + (" " + _SHORTENED_NOTE.format(n=len(shortened)).strip() if shortened else ""))}
+
+        return self._fit(render, self._steps(protected, others, keep),
+                         _REPLY_LIMIT if reply_room is None else reply_room,
+                         keep=protected + keep + others)
 
     def import_notes(self, path: str, sections=None, apply: bool = True) -> dict:
         """One-time import of a markdown notes file into cards, so a fresh scope is useful from the
@@ -2073,12 +2665,17 @@ class DumbMemory:
         one-time import from CLAUDE.md and your learned rules would have made it useful from the
         start". Host-agnostic: it takes a path; the agent names whatever its host keeps.
 
-        It imports MARKDOWN LIST ITEMS only ("- " / "* ", with indented continuation lines). Narrative
-        paragraphs are the project's story for humans and stay in the file — see the memory-vs-
-        instruction-file rule in the manual. Which sections: ``sections`` (case-insensitive substring
-        match on headings), or by default the headings that look like rules (gotchas, rules,
-        conventions, decisions, commands, build/test, setup, learned...). A file with no headings
-        imports all its items. Fenced code blocks are skipped.
+        It imports MARKDOWN LIST ITEMS only ("- ", "* " or "1. "). An item runs on over the lines
+        that follow it until a blank line, takes in a short sub-item (a longer one is an item of
+        its own), and keeps a fenced command written inside it. Narrative paragraphs are the
+        project's story for humans and stay in the file — see the memory-vs-instruction-file rule
+        in the manual. Which sections: ``sections`` (case-insensitive substring match on
+        headings), or by default the headings that look like rules (gotchas, rules, conventions,
+        decisions, commands, build/test, setup, learned...). A file with no headings imports all
+        its items. A fenced block outside any item is skipped, and so is an item under
+        ``_IMPORT_MIN_CHARS``; the reply counts both under ``left_out``. (Until 0.1.7 the second
+        line of an item that was not indented, numbered items, short sub-items and fenced
+        commands were all dropped, and nothing said so: found by review, 2026-12-26.)
 
         Each item becomes ONE fact card: title from its bold lead (or first words), the item text as
         content (bold markers stripped, backticks KEPT so commands survive), keywords from the heading
@@ -2096,7 +2693,7 @@ class DumbMemory:
         if os.path.getsize(p) > _IMPORT_MAX_BYTES:
             return {"error": f"{raw_path!r} is over {_IMPORT_MAX_BYTES:,} bytes — import one section "
                              f"(sections=[...]) or a smaller file", "imported": 0}
-        with open(p, encoding="utf-8", errors="replace") as fh:
+        with open(p, encoding="utf-8-sig", errors="replace") as fh:     # a byte-order mark is not a heading's first letter
             text = fh.read()
         wanted = [str(w).lower() for w in (sections or []) if str(w).strip()]
         has_headings = bool(re.search(r"^#{1,6}\s+\S", text, re.M))
@@ -2111,8 +2708,9 @@ class DumbMemory:
 
         heading, sel = "", (not has_headings)
         used, skipped, items = [], [], []          # items: (heading, raw item text)
-        cur = None
-        in_code = False
+        cur, cur_indent = None, 0
+        in_code, code_in_item, code = False, False, []
+        left_out = {"too_short": 0, "code_blocks": 0}
 
         def flush():
             nonlocal cur
@@ -2120,12 +2718,32 @@ class DumbMemory:
                 items.append(tuple(cur))
                 cur = None
 
+        gap = False                                # a blank line has been seen since the item's last line
         for line in text.splitlines():
-            if line.strip().startswith("```"):
-                in_code = not in_code
-                flush()
+            if not in_code and not line.strip():
+                gap = cur is not None
+                continue
+            if gap:
+                # After a blank line an item goes on only with an indented line: its second
+                # paragraph. Anything else ends it (it used to end at the blank line, and the
+                # second paragraph was dropped without a word).
+                gap = False
+                indent = len(line) - len(line.lstrip(" \t"))
+                if not (indent > cur_indent and not re.match(r"^\s*#{1,6}\s", line)):
+                    flush()
+            if line.strip().startswith(("```", "~~~")):
+                if not in_code:
+                    in_code, code_in_item, code = True, cur is not None, []
+                else:
+                    in_code = False
+                    if code_in_item and cur is not None and code:
+                        cur[1] += " `" + "; ".join(code) + "`"      # the command stays with its item
+                    elif sel and code:
+                        left_out["code_blocks"] += 1
                 continue
             if in_code:
+                if line.strip():
+                    code.append(line.strip())
                 continue
             m = re.match(r"^(#{1,6})\s+(.*)", line)
             if m:
@@ -2134,27 +2752,39 @@ class DumbMemory:
                 sel = selected(heading)
                 (used if sel else skipped).append(heading)
                 continue
-            m = re.match(r"^\s*[-*]\s+(.*)", line)
+            m = re.match(r"^(\s*)(?:[-*+]|\d{1,3}[.)])\s+(.*)", line)
             if m:
+                indent, body = len(m.group(1).expandtabs(4)), m.group(2).strip()
+                if cur is not None and indent > cur_indent and len(body) < _IMPORT_MIN_CHARS:
+                    cur[1] += " - " + body                 # a short sub-item belongs to its parent
+                    continue
                 flush()
                 if sel:
-                    cur = [heading, m.group(1).strip()]
+                    cur, cur_indent = [heading, body], indent
                 continue
-            if cur is not None and line.startswith("  ") and line.strip():
-                cur[1] += " " + line.strip()           # indented continuation of the same item
+            if cur is not None and line.strip():
+                cur[1] += " " + line.strip()               # the item runs on until a blank line
                 continue
             flush()
         flush()
 
         base = os.path.basename(p)
-        sigs = []
+        sigs, found = [], []
         for head, body in items:
+            # Read by the key guard BEFORE a title is cut from it. A title is the first 80
+            # characters of the item, and half an object ('{"api_key": {"value": "Zq7...')
+            # is not read as one: the title kept the key, whole or in part, while the reply
+            # said "redacted" for the text (review, 2026-12-27). And read AFTER the bold marks
+            # are taken out: "**Password:** ..." is "Password: ..." in the card.
             plain = re.sub(r"\*\*|__", "", body)
             plain = re.sub(r"\s+", " ", plain).strip()
+            plain, hit = _redact_secrets(plain)                # the text the card is made from, marks gone
+            found += hit
             if len(plain) < _IMPORT_MIN_CHARS:
+                left_out["too_short"] += 1
                 continue
             lead = re.match(r"\*\*(.+?)\*\*", body)
-            title = (lead.group(1) if lead else plain).strip().rstrip(".:→- ")[:80]
+            title = (_redact_secrets(lead.group(1))[0] if lead else plain).strip().rstrip(".:→- ")[:80]
             head_words = [w for w in re.findall(r"[a-z][a-z0-9_-]{2,}", head.lower())
                           if w not in _STOP][:4]
             sigs.append({"kind": "fact", "title": title, "content": plain,
@@ -2163,14 +2793,24 @@ class DumbMemory:
                          "volatility": "decision" if "decision" in head.lower() else "invariant",
                          "basis": "told",                       # a document said so
                          "description": f"imported from {base} § {head or 'top'}"})
-        existing = {(x.title or "").lower() for x in self.store.all_signals()}
-        fresh = [x for x in sigs if x["title"].lower() not in existing]
+        # Already present means the same title AND the same text. Two items under one bold lead
+        # ("**Fix:** ...") share a title, and the second used to be reported as present and dropped.
+        same = lambda t: " ".join(t.lower().split())                     # noqa: E731
+        existing = {(same(x.title or ""), same(x.content or "")) for x in self.store.all_signals()}
+        fresh = [x for x in sigs if (same(x["title"]), same(x["content"])) not in existing]
         already = len(sigs) - len(fresh)
         result = {"file": base, "apply": bool(apply),
                   "sections_used": used, "sections_skipped": skipped,
                   "candidates": len(sigs), "already_present": already, "imported": 0,
                   "preview": [{"title": x["title"], "section": x["description"].split("§ ", 1)[-1]}
-                              for x in fresh[:_IMPORT_PREVIEW]]}
+                              for x in fresh[:_IMPORT_PREVIEW]],
+                  **_guard_note(found)}
+        if any(left_out.values()):
+            result["left_out"] = {k: v for k, v in left_out.items() if v}
+            result["left_out_note"] = (
+                f"Under the sections used, these were not imported and stay in the file: list items "
+                f"under {_IMPORT_MIN_CHARS} characters (too_short) and fenced blocks outside any "
+                "list item (code_blocks). Store one by hand with store_signals if it is a rule.")
         if not apply or not fresh:
             result["instruction"] = (
                 f"Preview only — nothing written. {len(fresh)} item(s) would be imported from "
@@ -2182,7 +2822,8 @@ class DumbMemory:
         res = self.store_signals(fresh)
         result["imported"] = int(res.get("stored", 0))
         result["deduplicated"] = len(fresh) - result["imported"]
-        for k in ("redacted", "warning", "please_summarise", "possible_supersedes"):
+        for k in ("redacted", "warning", "please_summarise", "possible_supersedes",
+                  "long_cards", "long_cards_more", "long_cards_note"):
             if k in res:
                 result[k] = res[k]
         result["instruction"] = (
@@ -2192,24 +2833,72 @@ class DumbMemory:
         return result
 
     def get(self, ids) -> List[str]:
+        """The whole text of each card named, in the order asked."""
+        if isinstance(ids, str):
+            ids = [ids]                                    # one id, not a list of its letters
         self._session["reads"] += 1
         self._stores_since_recall = 0          # any read clears the write/read imbalance nudge
         by_id = {s.signal_id: s for s in self.store.all_signals()}
-        got = [by_id[i] for i in ids if i in by_id]
+        got = [by_id[i] for i in (ids or []) if i in by_id]
         self._touch(got)                                   # retrieval boosts importance (usage)
         out = [self._card_text(s) for s in got]
         return out
 
+    def read_cards(self, ids, reply_room: Optional[int] = None) -> dict:
+        """``get`` for one reply of limited size: whole cards, in the order asked, for as many as
+        the reply holds. A card is never shortened here, since this is the call that returns a
+        card whole. The ones that did not fit are named under ``not_sent`` for a second call, and
+        ids the memory does not hold under ``unknown``. A card bigger than a whole reply is still
+        sent, alone. (Ten 5,000-character cards, which is what a fold asks for, came to 52,396
+        characters in one reply: past the size at which the host sets it aside in a file.)"""
+        if isinstance(ids, str):
+            ids = [ids]
+        ids = list(dict.fromkeys(i for i in (ids or []) if isinstance(i, str)))
+        room = _REPLY_LIMIT if reply_room is None else reply_room
+        self._session["reads"] += 1
+        self._stores_since_recall = 0
+        by_id = {s.signal_id: s for s in self.store.all_signals()}
+        known = [by_id[i] for i in ids if i in by_id]
+        unknown = [i for i in ids if i not in by_id]
+
+        def reply(n) -> dict:
+            left = [s.signal_id for s in known[n:]]
+            # The two lists of ids are bounded too: 3,000 ids named back made a reply of 56,000
+            # characters with not one card in it.
+            return {"cards": [self._card_text(s) for s in known[:n]],
+                    "ids": [s.signal_id for s in known[:n]],
+                    **({"not_sent": left[:_IDS_ECHOED],
+                        **({"not_sent_more": len(left) - _IDS_ECHOED} if len(left) > _IDS_ECHOED else {}),
+                        "not_sent_note": (f"{len(left)} more did not fit in this reply. Nothing is "
+                                          "shortened here: call get again with the ids under "
+                                          "not_sent.")} if left else {}),
+                    **({"unknown": [i if len(i) <= _ID_SHOWN else i[:_ID_SHOWN] + "…" for i in unknown[:_UNKNOWN_ECHOED]],
+                        **({"unknown_more": len(unknown) - _UNKNOWN_ECHOED} if len(unknown) > _UNKNOWN_ECHOED else {}),
+                        "unknown_note": "No card has these ids: check them against list() or recall()."}
+                       if unknown else {})}
+
+        n = self._rows_that_fit(reply, len(known), room)
+        self._touch(known[:n])
+        return reply(n)
+
     def list_cards(self, kind: Optional[str] = None, pinned: Optional[bool] = None,
                    include_archived: bool = False, include_older: bool = True,
                    contains: Optional[str] = None, limit: Optional[int] = None,
-                   include_retired: bool = False, unlabelled: bool = False) -> dict:
+                   include_retired: bool = False, unlabelled: bool = False,
+                   offset: int = 0, reply_room: Optional[int] = None, long: bool = False) -> dict:
         """Browse what's stored (the inspect / 'get_memories' path). Filters: ``kind``
         ('fact'|'behavioural'), ``pinned`` (True/False), ``include_archived`` (folded-away cards),
         ``include_older`` (superseded [older] versions), ``include_retired`` (procedures retired for
         repeated failure), ``contains`` (substring over title/content/keywords),
-        ``unlabelled`` (only fact cards missing a volatility or basis label). Returns
-        card manifests (+ pinned/archived flags) and match counts. Read-only."""
+        ``unlabelled`` (only fact cards missing a volatility or basis label), ``long`` (only
+        fact cards over ``_LONG_CARD_WORDS`` words, each with its ``words``: the ones to split,
+        longest first). Returns card manifests (+ pinned/archived flags) and match counts. Read-only.
+
+        Given ``reply_room`` (the server always gives it), one reply holds as many rows as fit
+        in that many bytes. When rows are left over, ``next_offset`` says where they start: call
+        again with ``offset`` set to it. A list of about 200 cards used to pass the size at which
+        the host sets a reply aside in a file (review, 2026-12-26). Called without it, as from
+        Python, the list comes in one piece as it always did."""
         needle = (contains or "").lower().strip()
         out = []
         for s in self.store.all_signals():
@@ -2227,20 +2916,35 @@ class DumbMemory:
                 continue
             if unlabelled and not _missing_labels(s):
                 continue
+            if long and not (s.is_fact and _word_count(s.content) > _LONG_CARD_WORDS):
+                continue
             if needle:
-                hay = " ".join([s.title or "", s.content or "", " ".join(s.keywords or [])]).lower()
-                if needle not in hay:
+                if needle not in self._embed_text(s).lower():   # title, keywords, and what the card says
                     continue
             man = _manifest(s)
             man["pinned"] = self.is_pinned(s)
             man["archived"] = bool(getattr(s, "archived", False))
             man["uses"] = self._access.get(s.signal_id, 0)   # how many times it's been retrieved
+            if long:
+                man["words"] = _word_count(s.content)
             out.append(man)
+        if long:
+            out.sort(key=lambda man: -man["words"])
         matched = len(out)
-        if limit:
-            out = out[:int(limit)]
-        return {"cards": out, "count": len(out), "matched": matched,
-                "summaries": len(self._summaries())}
+        start, most = max(0, _whole(offset, 0)), _whole(limit, 0)
+        out = out[start:]
+        if most > 0:                                       # none, nothing or a negative number: no limit
+            out = out[:most]
+        n_summaries = len(self._summaries())
+
+        def reply(n) -> dict:
+            left = matched - start - n
+            return {"cards": out[:n], "count": n, "matched": matched, "summaries": n_summaries,
+                    **({"next_offset": start + n,
+                        "note": (f"{left} more match and are not in this reply: call list again "
+                                 f"with offset={start + n} for the next ones.")} if left > 0 else {})}
+
+        return reply(self._rows_that_fit(reply, len(out), reply_room))
 
     # -- procedural validation gates ---------------------------------------------------
 
@@ -2319,7 +3023,7 @@ class DumbMemory:
         return out
 
     def cold_cards(self, min_idle: Optional[int] = None, max_uses: int = 0,
-                   older_than_days: Optional[float] = None) -> dict:
+                   older_than_days: Optional[float] = None, reply_room: Optional[int] = None) -> dict:
         """Flag CLEANUP candidates — cards that have (almost) never been retrieved and are old. 'Old'
         is measured two ways: by default, by how many cards were added since (``min_idle``, default
         ``hot_cap`` — deterministic, always works); or, if you pass ``older_than_days``, by real
@@ -2352,7 +3056,14 @@ class DumbMemory:
             cold.append(man)
         hint = (f"{len(cold)} card(s) stored a while ago and never retrieved — review and delete(ids) "
                 "any junk. Memory never deletes on its own." if cold else "nothing to clean up")
-        return {"cold": cold, "count": len(cold), "hint": hint}
+
+        def reply(n) -> dict:
+            return {"cold": cold[:n], "count": len(cold), "hint": hint,
+                    **({"shown": n, "note": (f"The {n} oldest of {len(cold)} are shown: the rest do not "
+                                             "fit in one reply. Deal with these and ask again.")}
+                       if n < len(cold) else {})}
+
+        return reply(self._rows_that_fit(reply, len(cold), reply_room))
 
     def delete(self, ids) -> dict:
         """Permanently forget cards by id — the ONE destructive operation (privacy / 'forget me' /
@@ -2363,6 +3074,7 @@ class DumbMemory:
         removed = self.store.delete(ids) if hasattr(self.store, "delete") else 0
         for i in ids:
             self._emb_cache.pop(i, None)
+            self._piece_cache.pop(i, None)
             self._tok_cache.pop(i, None)
             self._bar_cache.pop(i, None)
             self._ent_cache.pop(i, None)
@@ -2383,12 +3095,22 @@ class DumbMemory:
     # -- swarm interop: a live per-agent context card peers can read --------------
 
     @staticmethod
-    def _context_agent(s: Signal) -> str:
+    def _profile(s: Signal) -> Optional[dict]:
+        """An agent profile as stored, or None when the row does not hold one (a row edited by
+        hand to a number, a list or plain words stopped every call that reads profiles)."""
         import json
         try:
-            return (json.loads(s.content or "{}").get("agent") or "").lower()
+            c = json.loads(s.content or "{}")
         except Exception:
-            return ""
+            return None
+        if not isinstance(c, dict):
+            return None
+        c["agent"] = _text_of(c.get("agent")).strip()
+        return c
+
+    @staticmethod
+    def _context_agent(s: Signal) -> str:
+        return ((DumbMemory._profile(s) or {}).get("agent") or "").lower()
 
     def set_context_card(self, agent: str, identity: str = None, focus: str = None,
                          priorities=None, goals=None, capabilities=None) -> dict:
@@ -2399,13 +3121,13 @@ class DumbMemory:
         change; the rest survive — so a focus update never wipes your declared capabilities). Pinned
         + kept out of normal recall (its own channel). See id_card() for the composed handshake view."""
         import json
-        agent = (agent or "agent").strip()
         # A profile is free text written by the agent into the same file as the cards, so it
-        # passes the same credential guard.
+        # passes the same credential guard. The name is a name: whatever was sent, as text.
         clean, found = _redact_any({"agent": agent, "identity": identity, "focus": focus,
                                     "priorities": priorities, "goals": goals,
                                     "capabilities": capabilities})
-        agent = clean.pop("agent")
+        agent, more = _redact_secrets(_text_of(clean.pop("agent")).strip() or "agent")
+        found += more
         prior = next((c for c in self.context_cards(agent=agent)["cards"]), {})
         updates = clean
         card = {"agent": agent, **{k: prior.get(k) for k in updates},
@@ -2414,7 +3136,7 @@ class DumbMemory:
                  if s.title == _CONTEXT_TITLE and self._context_agent(s) == agent.lower()]
         if stale:
             self.delete(stale)                              # upsert: replace this agent's card
-        sig = fact_signal(title=_CONTEXT_TITLE, content=json.dumps(card),
+        sig = fact_signal(title=_CONTEXT_TITLE, content=json.dumps(card, ensure_ascii=False),
                           keywords=["context", agent.lower()], importance_base=0.9, pinned=True)
         self.store.add([sig])
         return {"agent": agent, "id": sig.signal_id, **_guard_note(found)}
@@ -2475,8 +3197,8 @@ class DumbMemory:
         tr = exp["track_record"]
         role = (scope["role"] or {}).get("persona") if scope["role"] else None
         health = (exp["memory"]["health"] or "").split(" — ")[0] or None
-        caps = prof.get("capabilities") or []
-        goals = prof.get("goals") or []
+        caps, goals = (list(v) if isinstance(v, (list, tuple)) else [v]     # one value in a row edited by hand
+                       for v in (prof.get("capabilities") or [], prof.get("goals") or []))
         proven = tr["proven"]
 
         card = {"name": prof.get("agent"), "identity": prof.get("identity"), "role": role,
@@ -2507,17 +3229,16 @@ class DumbMemory:
     def context_cards(self, agent: str = None) -> dict:
         """Read the swarm's context cards — every agent's current profile (or one agent's). This is
         how agents coordinate: understand who else is on the task and what each is doing."""
-        import json
         self._catch_up()                                   # reflect peers' latest writes (shared scope)
+        agent = agent if agent is None or isinstance(agent, str) else _text_of(agent)   # a name is text
         cards = []
         for s in self.store.all_signals():
             if s.title != _CONTEXT_TITLE or s.archived:
                 continue
-            try:
-                c = json.loads(s.content or "{}")
-            except Exception:
+            c = self._profile(s)
+            if c is None:
                 continue
-            if agent and (c.get("agent") or "").lower() != agent.strip().lower():
+            if agent and c["agent"].lower() != agent.strip().lower():
                 continue
             cards.append(c)
         return {"agents": [c.get("agent") for c in cards], "cards": cards}
@@ -2560,11 +3281,28 @@ class DumbMemory:
         pol = self.importance_policy
         if not pol:
             return 0.0
-        boost = float(pol.get("boost", 0.2) or 0.0)
-        if getattr(s, "kind", None) in set(pol.get("boost_kinds") or []):
+        # A role written as asked for (lists of words, a number) is read exactly as the
+        # published version read it. Anything else is read with some give: a settings file
+        # written by hand with "boost": "big" or "boost_keywords": 7 was taken as it stood, and
+        # every save failed from the moment memory had cards to fold (the published version
+        # too). What was taken is not changed: this is only how it is read. And it is read
+        # afresh each time, as it always was: remembered by which object held the role, the
+        # reading outlived the role when one was cleared and another of the same shape took
+        # its place in memory.
+        try:
+            boost = float(pol.get("boost", 0.2) or 0.0)
+        except (TypeError, ValueError):
+            boost = 0.2
+        if boost != boost:                                  # not a number
+            boost = 0.2
+        kinds = _role_words(pol.get("boost_kinds"))
+        # A keyword is compared without the space round it, on both sides. A card's keywords
+        # are kept without it now, so a role word typed "deploy " no longer met the card typed
+        # the same way, which the published version weighted up (review, 2026-12-27).
+        kws = {k.strip().lower() for k in _role_words(pol.get("boost_keywords"))}
+        if getattr(s, "kind", None) in kinds:
             return boost
-        kws = {k.lower() for k in (pol.get("boost_keywords") or [])}
-        if kws and kws.intersection(k.lower() for k in (s.keywords or [])):
+        if kws and kws.intersection(k.strip().lower() for k in (s.keywords or [])):
             return boost
         return 0.0
 
@@ -2606,7 +3344,8 @@ class DumbMemory:
         sync = getattr(self.store, "sync", None)
         changed = sync() if callable(sync) else None
         if changed:
-            for cache in (self._emb_cache, self._tok_cache, self._bar_cache, self._ent_cache):
+            for cache in (self._emb_cache, self._piece_cache, self._tok_cache, self._bar_cache,
+                          self._ent_cache):
                 for sid in changed:
                     cache.pop(sid, None)
             self._idf = None
@@ -2638,6 +3377,7 @@ class DumbMemory:
         big enough that cold-load embedding + per-query scan slow down (fix: hierarchical
         consolidation — summarise the summaries — and/or persist embeddings)."""
         self._catch_up()                                   # reflect peers' latest writes (shared scope)
+        self._check_search()
         cards = self.store.all_signals()
         hot = self._hot()
         archived = [s for s in cards if getattr(s, "archived", False)]
@@ -2659,6 +3399,9 @@ class DumbMemory:
                                               len(archived), len(self._summaries())),
                 **self._policy_age(),
                 "unlabelled": sum(1 for s in hot if s.is_current and _missing_labels(s)),
+                # cards to hand that hold more than one card should: list(long=true) names them
+                "long_cards": sum(1 for s in hot if s.is_current and s.is_fact
+                                  and _word_count(s.content) > _LONG_CARD_WORDS),
                 **self._pin_saturation_note(),
                 **self._embedder_note(),
                 "cold": self.cold_cards()["count"]}          # old + never-retrieved -> cleanup hint
@@ -2748,8 +3491,8 @@ class DumbMemory:
         A config written before this was recorded has no date and reports none rather than a guess."""
         if not self.importance_policy:
             return {}
-        out = {"persona": (self.importance_policy.get("persona") or "")[:200]}
-        when = getattr(self, "_policy_set_at", None)
+        out = {"persona": _text_of(self.importance_policy.get("persona"))[:200]}
+        when = getattr(self, "_policy_set_at", None)        # text or nothing: see _take_config
         if not when:                                    # configs written before the date was kept:
             import os                                   # the sidecar's last write is the best clue
             from datetime import datetime, timezone
@@ -2791,6 +3534,23 @@ class DumbMemory:
         present only while it is outstanding, so the list never becomes a banner agents learn to
         ignore. Order is by what got skipped most in the field: the policy first."""
         out = []
+        aside = getattr(self.store, "set_aside", None)
+        if aside:
+            # Present for this session only: the next one starts from a file that reads.
+            out.append(
+                {"when": "NOW — the memory file had a fault",
+                 "do": (f"Tell the user: the memory file {aside['why']}. Before anything was "
+                        f"written, a copy of it as it stood was kept at {aside['copy']}. Cards in "
+                        "that copy that are missing from memory can be recovered from it by hand."),
+                 "why": "memory may be missing cards the user expects, and only they can decide "
+                        "what to do with the copy"})
+        if self._settings_aside:
+            out.append(
+                {"when": "NOW — the settings file had a fault",
+                 "do": ("Tell the user: the memory's settings file could not be read, so the role and "
+                        "every setting are back at their defaults. A copy of the file as it stood was "
+                        f"kept at {self._settings_aside['copy']}."),
+                 "why": "the role and the dials they chose are not in force until they are set again"})
         if not self.importance_policy:
             out.append(
                 {"when": "NOW — nothing is set", "do": "configure(importance_policy={persona, "
@@ -2839,14 +3599,20 @@ class DumbMemory:
         this is the surface for when the USER asks the running agent "what can you do / how do I tune
         your memory?" mid-session. Returns the current editable policy, what's locked (and why), the
         mode, and a plain-English map of what the user can SAY to change each thing. Read-only."""
+        self._check_search()
         soft = sorted(self._locked - self._hard_locked)
         hard = sorted(self._hard_locked)
         current = {"importance_policy": self.importance_policy or None,
                    **{k: getattr(self, k) for k in _CONFIGURABLE},      # every dial, none left unnamed
                    "wiki_link": self.wiki_link}
         locked_info = None
-        if soft or hard:
+        if soft or hard or self._lock_unknown:
             locked_info = {"soft": soft, "hard": hard}
+            if self._lock_unknown:                  # a lock nobody understood locks nothing: say so
+                locked_info["not_understood"] = self._lock_unknown
+                locked_info["not_understood_note"] = (
+                    "SIGNAL_MEMORY_LOCK names these and no setting has that name, so they lock "
+                    "nothing. Tell the user: the names of the settings are under 'current'.")
             if hard:                                # what the outside lock holds each dial at
                 locked_info["held_at"] = {k: getattr(self, k) for k in hard if k != "importance_policy"}
             if self._lock_ignored:
@@ -2855,6 +3621,9 @@ class DumbMemory:
                     "The settings file holds other values for these dials. They were NOT applied: "
                     "a dial locked from outside takes the value written in the lock "
                     "(SIGNAL_MEMORY_LOCK=name=value) or its built-in default. Tell the user.")
+        meaning_off = self._rank_mode("-") == "keyword"
+        adjusted = {k: v for k, v in self._file_adjusted.items()
+                    if getattr(self, k, None) == v.get("applied")}      # until the dial is set again
         can_ask = [
             {"say": "you're my <role>; prioritise <X>",
              "changes": "what memory keeps + pins first (importance_policy)", "works": "either mode, at once"},
@@ -2877,8 +3646,10 @@ class DumbMemory:
              "changes": "retrieval weights", "works": "auto: freely; guided: on your say-so"},
             {"say": "be less strict when you look things up / you keep saying nothing matches",
              "changes": "how sure recall must be that a card is about the question (relevance_floor — "
-                        "lower it, e.g. 0.40, to answer more loosely worded questions)",
-             "works": "auto: freely; guided: on your say-so"},
+                        "lower it, e.g. 0.40, to answer more loosely worded questions; "
+                        f"{_RELEVANCE_FLOOR_MIN:.2f} is the lowest it goes)",
+             "works": ("NOT AT PRESENT: matching by meaning is off, and this setting only acts when "
+                       "it is on" if meaning_off else "auto: freely; guided: on your say-so")},
             {"say": "manage your own memory / stop checking with me",
              "changes": "autonomy -> auto (full self-management)", "works": "unless autonomy is hard-locked"},
             {"say": "lock these settings / don't change X",
@@ -2942,6 +3713,14 @@ class DumbMemory:
                 "yours_in_any_mode": ["importance_policy", "store", "pin", "unpin", "supersede",
                                       "recall", "summarise", "delete", "scope", "context/id cards"],
                 "locked_in_guided": (sorted(self._GUIDED_LOCKED) if self.autonomy == "guided" else []),
+                "search": self._rank_mode("-"),
+                **({"no_effect_now": {k: _NO_EFFECT_NOW.replace("Saved, but it", "Setting it")
+                                      for k in _NEEDS_MEANING}} if meaning_off else {}),
+                **({"settings_file_adjusted": adjusted,
+                    "settings_file_note": ("The settings file holds values outside what these dials "
+                                           "allow. The values in use are the 'applied' ones; the file "
+                                           "is rewritten the next time a setting is changed. Tell the "
+                                           "user.")} if adjusted else {}),
                 "can_ask": can_ask,
                 "you_should": you_should,
                 "note": ("\"Guided\" locks the LIFECYCLE DIALS ONLY (listed in locked_in_guided) so "
@@ -3005,10 +3784,22 @@ class DumbMemory:
         if not val:
             return set()
         keys = cls._LOCKABLE | {"autonomy"}
-        if str(val).strip().lower() == "all":
-            return set(keys)
-        names = {k.split("=", 1)[0].strip() for k in str(val).split(",")}
-        return {k for k in names if k in keys}
+        names = {name for name, _ in cls._lock_entries(val)}
+        return set(keys) if "all" in names else names & keys       # "all," and "all;hot_cap=80" locked nothing
+
+    @staticmethod
+    def _lock_entries(val) -> list:
+        """The entries of an outside lock as (name, value or None). Read with some give, because
+        a person types it and a lock that is not understood locks nothing: entries are set
+        apart by commas or semicolons, a name from its value by "=" or ":", and a name may be
+        in any case (" Hot_Cap = 70 " and "hot_cap:80" both locked nothing and said nothing)."""
+        import re
+        out = []
+        for part in re.split(r"[,;]", str(val or "")):
+            if part.strip():
+                name, sign, raw = re.sub(r"[:=]", "=", part, count=1).partition("=")
+                out.append((name.strip().lower(), raw.strip() if sign else None))
+        return out
 
     @classmethod
     def _parse_lock_values(cls, val) -> dict:
@@ -3016,19 +3807,33 @@ class DumbMemory:
         dial named without a value is held at its built-in default. Either way a locked dial's
         value comes from outside the project folder, where the settings file cannot reach it."""
         out = {}
-        for part in str(val or "").split(","):
-            if "=" not in part:
-                continue
-            key, raw = (x.strip() for x in part.split("=", 1))
-            try:
-                if key in _CONFIGURABLE:
-                    out[key] = _clamp_dial(key, _CONFIGURABLE[key](raw))
-                elif key == "autonomy" and raw.lower() in ("guided", "auto"):
-                    out[key] = raw.lower()
-                elif key == "wiki_link" and raw.lower() in ("on", "off", "true", "false"):
-                    out[key] = raw.lower() in ("on", "true")
-            except (TypeError, ValueError):
-                continue                                   # an unreadable value: held at the default
+        # Read twice: with some give, then as the published version read it (entries set apart
+        # by commas only, a name exactly as it is spelt, "=" between name and value), so that
+        # whatever that reading held stands. With "hot_cap = 80, Hot_Cap = -5" it held 80; read
+        # only with give, the two names were one and the second took its place.
+        exact = [tuple(x.strip() for x in part.split("=", 1)) for part in str(val or "").split(",") if "=" in part]
+        for published, entries in ((False, cls._lock_entries(val)), (True, exact)):
+            for key, raw in entries:
+                if raw is None:
+                    continue
+                try:
+                    if key in _CONFIGURABLE:
+                        try:
+                            value = _CONFIGURABLE[key](raw)
+                        except ValueError:
+                            if published:
+                                continue
+                            number = float(raw)                        # "80.0" or "1e2" for a whole number
+                            value = _CONFIGURABLE[key](number)
+                            if value != number:                        # "80.5" and "0.4" are not whole: unreadable,
+                                continue                               # as they were, not 80 and 1
+                        out[key] = _clamp_dial(key, value)
+                    elif key == "autonomy" and raw.lower() in ("guided", "auto"):
+                        out[key] = raw.lower()
+                    elif key == "wiki_link" and raw.lower() in ("on", "off", "true", "false"):
+                        out[key] = raw.lower() in ("on", "true")
+                except (TypeError, ValueError, OverflowError):  # "inf", read as a number, is not a whole one
+                    continue                                   # an unreadable value: held at the default
         return out
 
     def _apply_config(self, settings: dict, persist: bool, force: bool = False) -> dict:
@@ -3040,7 +3845,7 @@ class DumbMemory:
         # not an attribute, never persisted, so a peer/restart inherits no standing "always allow" bit.
         user_req = bool(settings.get("user_requested"))
         # An agent may lift a SOFT lock (via unlock); a HARD (env) lock is never liftable.
-        self._locked -= (set(settings.get("unlock") or []) - self._hard_locked)
+        self._locked -= (set(_list_of(settings.get("unlock"))) - self._hard_locked)
         applied, rejected, overridden, clamped = {}, [], [], {}
 
         def take(key) -> bool:
@@ -3089,14 +3894,14 @@ class DumbMemory:
                 self._policy_set_at = _now_iso()
         if isinstance(settings.get("knowledge_slots"), dict) and take("knowledge_slots"):
             # {slot_name: [trigger terms]} — normalise to lists of lower-cased strings
-            self.knowledge_slots = {str(k): [str(t).lower() for t in (v or [])]
+            self.knowledge_slots = {_text_of(k)[:_SLOT_NAME]: [t.lower() for t in _list_of(v)]
                                     for k, v in settings["knowledge_slots"].items()}
             applied["knowledge_slots"] = self.knowledge_slots
         lock = settings.get("lock")                          # freeze keys (soft — user-removable)
         if lock is True:
             self._locked |= set(self._LOCKABLE)
         elif lock:
-            self._locked |= {k for k in lock if k in self._LOCKABLE}
+            self._locked |= {k for k in _list_of(lock) if k in self._LOCKABLE}
         if persist:
             self._persist_config()
         return {"applied": applied, "rejected_locked": rejected, "user_overridden": overridden,
@@ -3117,9 +3922,21 @@ class DumbMemory:
             if isinstance(settings.get(key), dict):
                 settings[key], f = _redact_any(settings[key], keys=True)
                 found += f
+        if isinstance(settings.get("knowledge_slots"), dict):
+            # The terms are put into plain form here, and read again as the text they become:
+            # done only later, a pair inside a list of terms was written as "password: ..."
+            # with nothing having read it.
+            plain = {_text_of(k): _list_of(v) for k, v in settings["knowledge_slots"].items()}
+            settings["knowledge_slots"], f = _redact_any(plain)
+            found += f
         res = self._apply_config(settings, persist=True)
+        if any(k in _NEEDS_MEANING for k in res["applied"]):
+            self._check_search()                            # is matching by meaning really on?
+        idle = ({k: _NO_EFFECT_NOW for k in res["applied"] if k in _NEEDS_MEANING}
+                if self._rank_mode("-") == "keyword" else {})
         return {"configured": res["applied"], "rejected_locked": res["rejected_locked"],
                 "user_overridden": res["user_overridden"], "clamped": res["clamped"],
+                **({"no_effect_now": idle} if idle else {}),
                 "locked": sorted(self._locked | self._hard_locked), "autonomy": self.autonomy,
                 "path": getattr(self.store, "path", None), **_guard_note(found)}
 
@@ -3154,8 +3971,36 @@ class DumbMemory:
                 cfg = json.load(open(cp))
             except Exception:
                 cfg = None                                       # unreadable: defaults, and the lock's values
+            if not isinstance(cfg, dict) and os.path.getsize(cp):
+                # The role and every setting fall back to their defaults, and the next change
+                # writes this file again. Keep what was there and say so (it used to go without
+                # a word: review, 2026-12-27).
+                self._keep_settings_aside(cp)
         if isinstance(cfg, dict):
-            locked = set(cfg.get("_locked") or [])
+            try:
+                self._take_config(cfg)
+            except Exception:
+                # It parsed, and holds something that cannot be used (a number where a list
+                # belongs). Every call then failed with a Python error and nothing was kept.
+                cfg = None
+                self._keep_settings_aside(cp)
+        if self._hard_values:                                    # the lock's own values, file or no file
+            self._apply_config(dict(self._hard_values), persist=False, force=True)
+
+    def _keep_settings_aside(self, cp: str) -> None:
+        import os
+        import shutil
+        try:
+            copy = f"{cp}.unreadable-{os.stat(cp).st_mtime_ns}"
+            if not os.path.exists(copy):
+                shutil.copy2(cp, copy)
+            self._settings_aside = {"copy": copy}
+        except OSError:
+            pass
+
+    def _take_config(self, cfg: dict) -> None:
+        if True:
+            locked = set(_list_of(cfg.get("_locked")))
             # A dial held by the OUTSIDE lock does not take its value from this file. Field check,
             # 2026-12-25: the file was applied with every lock lifted, so a dial edited by hand in
             # the project folder took effect in spite of SIGNAL_MEMORY_LOCK. The role settings
@@ -3164,11 +4009,14 @@ class DumbMemory:
             self._lock_ignored = {k: cfg[k] for k in held
                                   if k in cfg and cfg[k] != self._hard_values.get(k, getattr(self, k, None))}
             cfg = {k: v for k, v in cfg.items() if k not in held}
-            self._apply_config(cfg, persist=False, force=True)   # saved values for everything else
-            self._policy_set_at = cfg.get("_policy_set_at")
+            res = self._apply_config(cfg, persist=False, force=True)   # saved values for everything else
+            # A value the file holds outside a dial's range is brought into range, and guidance
+            # says so: a pass mark of 0.05 written by hand used to become 0.30 without a word,
+            # with the file still reading 0.05 (review, 2026-12-26).
+            self._file_adjusted = dict(res.get("clamped") or {})
+            when = cfg.get("_policy_set_at")
+            self._policy_set_at = when if isinstance(when, str) else None
             self._locked = locked - self._hard_locked
-        if self._hard_values:                                    # the lock's own values, file or no file
-            self._apply_config(dict(self._hard_values), persist=False, force=True)
 
     def _touch(self, sigs) -> None:
         """Record a retrieval — feeds the usage boost so used cards resist decay, and stamps last_used
@@ -3261,14 +4109,13 @@ class DumbMemory:
             add(self._rank(query, pool)[:drill_pool_cap] if pool else [])   # best archived, verbatim
             add(top[:summary_context])                      # a few summary index cards for overview
         if wants_ordering(query):
-            picked = sorted(picked, key=self._time_key)     # reconstruct the timeline for the answer
+            picked = self._in_time_order(picked)            # reconstruct the timeline for the answer
         self._touch(picked)                                 # retrieval boosts importance (usage)
         return picked
 
 
-
 for _name in ("store_signals", "relabel", "store_summary", "candidates", "drill", "recall",
-              "before_you_start", "import_notes", "get", "list_cards", "procedure_outcome", "unpin",
+              "before_you_start", "import_notes", "get", "read_cards", "list_cards", "procedure_outcome", "unpin",
               "cold_cards", "delete", "set_context_card", "id_card", "context_cards", "stats",
               "guidance", "knowledge_gaps"):
     setattr(DumbMemory, _name, _from_disk(getattr(DumbMemory, _name)))

@@ -158,6 +158,13 @@ WHEN THE USER SAYS SOMETHING WORTH REMEMBERING:
 - EXTRACT it into signals and call store_signals(signals). Each fact signal:
   {kind:"fact", title, content (the durable fact, include dates), keywords:[...], importance:0..1,
    volatility:"invariant"|"decision"|"external"}.
+- ONE POINT PER CARD, about 150 words at most. A card is matched, replaced and handed over as one
+  unit: a card holding five points is harder to find by any one of them, cannot be corrected a
+  point at a time, and makes every reply that carries it larger. A card over 150 words is stored
+  whole and named back to you under "long_cards". If it holds several points, store each as its
+  own card in the same call with supersedes:[that id] (add pinned:true if it was pinned); the long
+  card is kept as the older version. If it is one point told at length, leave it.
+  list(long=true) finds the long cards already stored, longest first.
 - SET volatility — what the fact DEPENDS ON — so a later recall knows whether to trust it or re-check
   it first. "invariant" = true because of a structural reason ("the CH prefix is required because the
   namespace collides") → ages forever. "decision" = a choice that holds until the user/you change it
@@ -172,7 +179,8 @@ WHEN THE USER SAYS SOMETHING WORTH REMEMBERING:
   until you relabel(ids, volatility=..., basis=...). Cards from before labels existed can be fixed the
   same way — list(unlabelled=true) finds them.
   Add ONE behavioural signal per exchange when relevant:
-  {kind:"behavioural", title, sentiment, friction, tool_choice, interaction, importance}.
+  {kind:"behavioural", title, content (what happened, in a sentence), sentiment, friction,
+   tool_choice, interaction, importance}. Its content is shown and searched along with its fields.
   Capture DECISIONS not abandoned exploration; capture mistakes/what-to-avoid; don't restate a fact
   already stored. If store_signals returns 'please_summarise', read those cards with get(source_ids),
   SUMMARISE them and call store_summary(text, source_ids). Cards younger than six hours are never
@@ -253,8 +261,18 @@ CONTEXT CARD + ID CARD (any agent — solo or swarm):
 
 WHEN YOU NEED TO RECALL:
 - Call recall(query). That's the whole thing: it returns the most relevant cards WITH their content
-  (raise 'limit' for more). If 'more' is true there were further relevant cards; if the answer isn't
-  there, call drill(summary_id) on one of the returned 'summaries' to reach archived history.
+  (raise 'limit' for more). If 'more' is true, 'more_count' further cards cleared the bar and a
+  bigger limit returns them; if the answer isn't there, call drill(summary_id) on one of the
+  returned 'summaries' to reach archived history.
+- Cards come back WHOLE, and so does every standing rule in before_you_start. Only when one reply
+  cannot hold them all does text give way, the least relevant first, and each card not sent whole
+  is listed under 'shortened' with how much of it is missing. Read it whole with get([id]) before
+  you rely on it. get never shortens a card: ids that do not fit in one reply come back under
+  'not_sent' for a second call.
+- A card that carries 'match' did NOT pass the usual test. Either it is the best match by meaning,
+  a little under the bar; or, with full search, NO card passed and this is a card of over 40
+  words ONE of whose sentences matched (shown under 'sentence'; one such card at most). Read
+  the card and check it answers the question before you rely on it.
 - Only reach for candidates(query) when you want to route over the INDEX yourself on a big store —
   it returns titles + keywords with NO content, so you then fetch the ids you chose with get(ids).
   Prefer current over [older] cards either way.

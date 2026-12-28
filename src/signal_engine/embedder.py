@@ -74,6 +74,75 @@ class LocalEmbedder:
             self.dim = self._model.get_sentence_embedding_dimension()
         return self._model
 
+    @staticmethod
+    def _weights_in(folder: str) -> bool:
+        """Are the model's weights in this folder, and whole? A safetensors file says in its
+        first bytes how long it must be, so one cut short is known without reading it."""
+        import json
+        import os
+        import struct
+        path = os.path.join(folder, "model.safetensors")
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                head = struct.unpack("<Q", f.read(8))[0]
+                if not 0 < head < min(size, 100_000_000):
+                    return False
+                tensors = json.loads(f.read(head))
+            return size == 8 + head + max(t["data_offsets"][1] for name, t in tensors.items() if name != "__metadata__")
+        except (OSError, ValueError, KeyError, TypeError, IndexError, struct.error):
+            pass
+        try:
+            return os.path.getsize(os.path.join(folder, "pytorch_model.bin")) > 0
+        except OSError:
+            return False
+
+    @classmethod
+    def _model_in(cls, folder: str) -> bool:
+        """Is everything the model library loads in this folder: the settings, the weights, and
+        the parts the model is put together from? Asked strictly, because the answer "yes" is
+        believed without loading anything, and "no" only costs one try at loading."""
+        import json
+        import os
+        def settings(*where) -> bool:                       # a file of settings that can be read as one
+            with open(os.path.join(folder, *where, "config.json")) as f:
+                return isinstance(json.load(f), dict)
+        try:
+            if not settings() or not cls._weights_in(folder):
+                return False
+            with open(os.path.join(folder, "modules.json")) as f:
+                parts = json.load(f)
+            return all(settings(part["path"])
+                       for part in parts if part.get("path") and str(part.get("type", "")).endswith("Pooling"))
+        except Exception:                                  # whatever the files hold: "no" is found out by loading
+            return False
+
+    def saved(self) -> bool:
+        """Is the model known to be on this machine, weights and all? Looked up where models are
+        kept, by reading folders and nothing else: no library is loaded to answer. A folder
+        given as the model's name; else the cache the model library would use: the folder
+        ``SENTENCE_TRANSFORMERS_HOME`` names if it is set, otherwise ``HF_HUB_CACHE``, or ``hub``
+        under ``HF_HOME``, or under ``~/.cache/huggingface``. False means "not found where I
+        looked", never "not there": the caller then finds out by using it. (A folder with its
+        settings and no weights is not a saved model: one such said "hybrid" until the first
+        search failed.)"""
+        import os
+        if self._model is not None:
+            return True
+        if os.path.isdir(self.model_name):
+            return self._model_in(self.model_name)
+        env = os.environ
+        cache = (env.get("SENTENCE_TRANSFORMERS_HOME") or env.get("HF_HUB_CACHE") or env.get("HUGGINGFACE_HUB_CACHE")
+                 or os.path.join(env.get("HF_HOME") or os.path.join(env.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                                                                     "huggingface"), "hub"))
+        name = self.model_name if "/" in self.model_name else f"sentence-transformers/{self.model_name}"
+        try:
+            repo = os.path.join(cache, "models--" + name.replace("/", "--"))
+            with open(os.path.join(repo, "refs", "main")) as f:        # which copy the library will load
+                return self._model_in(os.path.join(repo, "snapshots", f.read().strip()))
+        except (OSError, ValueError):                      # not there, or not text
+            return False
+
     def embed(self, texts: List[str]) -> List[List[float]]:
         if not texts:
             return []

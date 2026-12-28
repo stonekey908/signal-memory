@@ -13,12 +13,14 @@ keyword-only ranking (reported as ``ranked: "keyword"`` in every search response
 from __future__ import annotations
 
 import json
+import os
 import time
 import sys
 from typing import Optional
 
 from signal_engine import __version__
-from signal_engine.dumb_memory import DumbMemory, OPERATING_MANUAL
+from signal_engine.dumb_memory import DumbMemory, OPERATING_MANUAL, _REPLY_LIMIT, _nbytes, _whole
+from signal_engine.intake import _text_of
 from signal_engine.operating_manual import _PROTOCOL  # noqa: F401
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -31,7 +33,11 @@ TOOLS = [
                     "deploy pipeline\" / \"answering a question about pricing\") and it returns BOTH "
                     "halves you need: 'standing_rules' (the pinned staples that always apply — tools, "
                     "conventions, constraints) and 'about_this' (what memory holds about THIS task). "
-                    "You do not have to invent a search query — describe the moment. If 'matched' is "
+                    "You do not have to invent a search query — describe the moment. Every standing "
+                    "rule is there, whole unless the reply would be too big to send in one piece (then "
+                    "named under 'shortened'; get([id]) gives one whole; 'standing_rules_more' counts "
+                    "any that did not fit at all); a rule that bears on the task "
+                    "is marked 'about_this_task'. If 'matched' is "
                     "false nothing stored is about this task: say so rather than padding your answer "
                     "with the closest cards. If the reply carries 'action_required', setup for this scope is "
                     "still outstanding — do those items (one call each) before your next answer. Args: "
@@ -44,14 +50,15 @@ TOOLS = [
      # to 2048"); this one lost its last two rules for a while. The test suite now
      # fails any description over DESCRIPTION_LIMIT.
      "description": "Store what is worth remembering. signals = array of {kind:'fact'|'behavioural', title, "
-                    "content, keywords[], importance 0..1, pinned?, volatility, basis, supersedes?}. EVERY "
+                    "content, keywords[], importance 0..1, pinned?, volatility, basis, supersedes?}. ONE "
+                    "POINT PER CARD, 150 words at most (a card is found and replaced whole). EVERY "
                     "fact needs both labels: volatility = what it depends on ('invariant' | 'decision' | "
-                    "'external'; decision/external come back flagged 'verify before acting') and basis = how "
+                    "'external'; decision/external are flagged 'verify before acting') and basis = how "
                     "you know it ('seen' observed | 'told' by the user or a document | 'assumed' concluded, "
                     "not checked; flagged on recall). An unlabelled save is kept but named under "
                     "'unlabelled'; fix it with relabel(). 'supersedes':[old_ids] marks cards this one "
                     "CORRECTS (kept as [older]). Capture commands, procedures, the WHY behind decisions and "
-                    "what NOT to retry; skip abandoned exploration. Restatements auto-dedupe. WHAT BELONGS "
+                    "what NOT to retry; skip abandoned exploration. WHAT BELONGS "
                     "HERE: what an agent needs mid-task (commands, gotchas, decisions, preferences) and "
                     "anything cross-project; the project's instruction file (CLAUDE.md) keeps its story for "
                     "humans. Never both: import the file once with import_notes. NEVER store secrets (API "
@@ -61,9 +68,11 @@ TOOLS = [
                     "store a credential, SAY SO: silence looks identical to storing it. Returns 'stored', "
                     "and may add 'superseded'; 'please_summarise' (memory full: get(source_ids), summarise, "
                     "store_summary); 'related' (titles already stored on this subject; if yours replaces "
-                    "one, store it again with supersedes:[id], which links them without a copy); "
+                    "one, store it again with supersedes:[id]); "
                     "'imbalance' (saving without reading; names unread cards); 'pins_saturating' (unpin "
-                    "non-staples); 'unlabelled'; 'not_stored' (scored too low to keep); 'pinned_existing' or 'already_stored' (it was already in "
+                    "non-staples); 'unlabelled'; 'long_cards' (stored whole; split one that holds several "
+                    "points); 'no_content' (a fact with no 'content': not stored); 'not_stored' "
+                    "(scored too low to keep); 'pinned_existing' or 'already_stored' (already in "
                     "memory: now pinned if you sent pinned:true, else unchanged); 'pin_kept' (the card "
                     "that replaces a pinned card stays pinned).",
      "inputSchema": {"type": "object", "properties": {"signals": {"type": "array"}},
@@ -79,20 +88,20 @@ TOOLS = [
                     "prefers; before repeating or acting on a past decision; when starting work "
                     "in a scope you have worked in before; when asked why something is so. "
                     "Args: query (what you want to know), limit (how many cards, default "
-                    "5). Returns cards (id/title/content/keywords), 'summaries' you can drill() for "
-                    "older archived history, 'more' (whether relevant cards were cut off), and "
+                    "5). Returns cards (id/title/content/keywords; one that carries 'match' did not pass the usual test, e.g. a long card found by the one 'sentence' shown: check it), 'summaries' you can drill() for "
+                    "older archived history, 'more' and 'more_count' (cards that cleared the bar "
+                    "and are not shown; a bigger limit returns them, unless 'more_do_not_fit'), and "
                     "'ranked' ('hybrid'|'keyword'|'none'), and 'matched' — FALSE means nothing stored is "
                     "actually about your query and the cards are only the CLOSEST by ranking (titles only), so "
                     "say you don't have it rather than answering from them. Archived cards (folded into a "
                     "summary) are searched too and come back marked 'archived'. A query made only of words "
                     "like standing/rules/decisions/preferences returns the pinned rules. A card clears the bar by being "
                     "ABOUT your query (its title/keywords, or its meaning), not by mentioning a word of "
-                    "it, so ask in the subject's own words. Cards that cleared the bar all "
-                    "come back (no need to re-ask with a bigger limit); long ones are truncated with "
-                    "full text via get([id]). HEED any "
+                    "it, so ask in the subject's own words. Cards that cleared the bar "
+                    "come back WHOLE; only a reply too big to send in one piece shortens the least "
+                    "relevant, each named under 'shortened' (get([id]) gives one whole). HEED any "
                     "'verify before acting', 'assumed' or 'unlabelled' note on a card: that fact may have gone "
-                    "stale, or was never checked. If nothing "
-                    "relevant comes back, say you don't have it — don't force an answer. (For routing "
+                    "stale, or was never checked. (For routing "
                     "over a large index without content, see candidates.)",
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string"},
                      "limit": {"type": "integer"}}, "required": ["query"]}},
@@ -105,12 +114,15 @@ TOOLS = [
                      "required": ["query"]}},
     {"name": "drill",
      "description": "Given a summary_id, return the manifests of the cards that summary folded, so you can search "
-                    "deeper into archived history.",
+                    "deeper into archived history. 'not_shown' counts any that do not fit in one reply.",
      "inputSchema": {"type": "object", "properties": {"summary_id": {"type": "string"}},
                      "required": ["summary_id"]}},
     {"name": "get",
-     "description": "Fetch the full content of chosen card ids.",
-     "inputSchema": {"type": "object", "properties": {"ids": {"type": "array"}}, "required": ["ids"]}},
+     "description": "Fetch chosen cards WHOLE by id: a card is never shortened here. Args: ids (a list). "
+                    "Returns 'cards' in the order asked and their 'ids'; 'not_sent' = ids that did not "
+                    "fit in this reply (call get again with them); 'unknown' = ids memory does not hold.",
+     "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+                     "required": ["ids"]}},
     {"name": "store_summary",
      "description": "After a 'please_summarise', store your summary: text + source_ids from that instruction. The "
                     "sources are archived (kept, drillable via this summary). Pass summary_id to REFRESH a stale "
@@ -140,14 +152,16 @@ TOOLS = [
      "description": "ONE-TIME IMPORT of a markdown notes file into memory — the project's instruction "
                     "file (CLAUDE.md or equivalent) and any learned-rules file your host keeps (on "
                     "Claude Code: ~/.claude/insights/learned-rules.md) — so a fresh scope is useful from "
-                    "the first session instead of empty. Imports markdown LIST ITEMS only (narrative "
+                    "the first session instead of empty. Imports markdown LIST ITEMS only, bulleted or "
+                    "numbered (narrative "
                     "stays in the file), from headings that look like rules by default (gotchas, rules, "
                     "conventions, decisions, commands, build/test, setup, learned) or the ones you name. "
                     "Each item becomes one unpinned card with its source recorded; the credential guard "
                     "and dedup apply; re-runs skip what is already present. Args: path (the file; ~ is "
                     "expanded), sections (optional list of heading words to include), apply (default "
                     "true; pass false to PREVIEW what would be imported without writing). Returns "
-                    "imported, candidates, already_present, sections_used, sections_skipped, preview.",
+                    "imported, candidates, already_present, sections_used, sections_skipped, preview, "
+                    "and 'left_out' (items too short to be a rule, and code blocks outside any item).",
      "inputSchema": {"type": "object", "properties": {
          "path": {"type": "string"}, "sections": {"type": "array"}, "apply": {"type": "boolean"}},
          "required": ["path"]}},
@@ -156,14 +170,17 @@ TOOLS = [
                     "('fact'|'behavioural'), pinned, contains (substring over title/content/keywords), "
                     "include_archived, include_older, include_retired (procedures retired for repeated failure), "
                     "unlabelled (only fact cards missing a volatility or basis label — then relabel them), "
-                    "limit. Returns card manifests (id/title/keywords/kind/pinned/archived/older/uses, plus "
-                    "volatility/basis/unlabelled) + match counts. Use it for 'what do you remember about X' or "
-                    "to find a card's id before forgetting. Read-only.",
+                    "long (only fact cards over 150 words, longest first, each with its 'words': the ones "
+                    "to split into one card per point), limit, offset (start after this many). Returns card "
+                    "manifests (id/title/keywords/kind/pinned/archived/older/uses, plus "
+                    "volatility/basis/unlabelled) + match counts, and 'next_offset' when more match than "
+                    "one reply holds: call again with offset set to it. Use it for 'what do you remember "
+                    "about X' or to find a card's id before forgetting. Read-only.",
      "inputSchema": {"type": "object", "properties": {
          "kind": {"type": "string"}, "pinned": {"type": "boolean"}, "contains": {"type": "string"},
          "include_archived": {"type": "boolean"}, "include_older": {"type": "boolean"},
          "include_retired": {"type": "boolean"}, "unlabelled": {"type": "boolean"},
-         "limit": {"type": "integer"}}}},
+         "long": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}}},
     {"name": "relabel",
      "description": "Set the labels on cards ALREADY stored, without changing their text. Args: ids (card ids), "
                     "volatility ('invariant'|'decision'|'external' — what the fact depends on), basis ('seen'|"
@@ -209,7 +226,8 @@ TOOLS = [
                      "dedup_threshold (raise it for coding facts where filenames/versions look alike but differ), lex_weight, "
                      "entity_weight, recency_weight, trust_weight, retire_after_failures (failures in a row that retire a "
                      "how-to), narrow_k, broad_k, relevance_floor (how strict recall is about meaning; LOWER it, e.g. 0.40, if "
-                     "reworded questions come back as 'closest match'), relevance_coverage (share of a question's words a card "
+                     "reworded questions come back as 'closest match'; 0.30 is the lowest; it acts only with "
+                     "matching by meaning on), relevance_coverage (share of a question's words a card "
                      "must cover), wiki_link, wiki_surface_sim (meaning score at which a stored card is offered as 'likely "
                      "replaces'; raise it if suggestions are noise), wiki_link_sim (score at which a reworded fact replaces "
                      "the old one by itself). autonomy='guided' (default, predictable) | 'auto' (self-manage, retune freely). "
@@ -218,7 +236,7 @@ TOOLS = [
                      "your own tuning. lock=[keys] (or true) freezes dials, unlock=[keys] lifts a soft lock; keys in the "
                      "SIGNAL_MEMORY_LOCK env are hard-locked: no agent can move them and the settings file cannot either. "
                      "Persisted per scope (a swarm shares it), recomputed live. Returns applied, rejected_locked, "
-                     "user_overridden, clamped, locked, autonomy.",
+                     "user_overridden, clamped, no_effect_now, locked, autonomy.",
      "inputSchema": {"type": "object", "properties": {
          "autonomy": {"type": "string", "enum": ["guided", "auto"]}, "user_requested": {"type": "boolean"}, "importance_policy": {"type": "object"},
          "decay_half_life": {"type": "number"}, "hot_cap": {"type": "integer"}, "cards_per_summary": {"type": "integer"},
@@ -263,7 +281,8 @@ TOOLS = [
                     "Excludes pins, summaries and context cards. Review them and delete(ids) any junk; memory never "
                     "deletes on its own, so this is a suggestion, not an action. Args: min_idle (how old, counted "
                     "by cards-added-since; defaults to the hot capacity), older_than_days (age by real wall-clock "
-                    "time instead), max_uses (default 0). stats() also reports a 'cold' count.",
+                    "time instead), max_uses (default 0). stats() also reports a 'cold' count. When they "
+                    "do not all fit in one reply the oldest are sent, with 'shown' beside 'count'.",
      "inputSchema": {"type": "object", "properties": {
          "min_idle": {"type": "integer"}, "older_than_days": {"type": "number"},
          "max_uses": {"type": "integer"}}}},
@@ -322,14 +341,50 @@ def _build_memory(path: str) -> DumbMemory:
     return DumbMemory(store=KeywordStore(path), embedder=_shared_embedder(), wiki_link=wiki)
 
 
-def switch_scope(scope: Optional[str] = None, path: Optional[str] = None) -> DumbMemory:
+class _NotAMemoryFile(ValueError):
+    """What use_scope was pointed at exists and is not a memory file."""
+
+
+def switch_scope(scope: Optional[str] = None, path: Optional[str] = None, asked: bool = False) -> DumbMemory:
     """Point the session at a different scope (a named scope, an explicit path, or — with neither —
-    the per-folder default). Builds the store on first use, caches it, and makes it active."""
+    the per-folder default). Builds the store on first use, caches it, and makes it active.
+
+    ``asked``: the agent chose this file (use_scope). A file that is there, is not empty and
+    cannot be read as a list of cards is then left alone: pointed at NOTES.md, the next save
+    wrote memory over it (the published version kept no copy; a copy beside it is not what
+    the owner of NOTES.md expects either). The file a session STARTS on is another matter:
+    that one is set aside and reported, because there is no other memory to stay on."""
     global _active_path
     from signal_engine.scope import resolve_memory_path
-    _active_path = resolve_memory_path(explicit=path, scope=scope)
-    if _active_path not in _mems:
-        _mems[_active_path] = _build_memory(_active_path)
+    wanted = resolve_memory_path(explicit=path, scope=scope)
+    # Tried before it is made the scope in use, when the agent asks for it. A path that cannot
+    # be a file (a name too long, half an emoji) used to become the scope, and every call after
+    # it failed until another scope was chosen. The place a session STARTS on is not tried:
+    # there is no other memory to stay on, so a folder or an impossible name given from
+    # outside (SIGNAL_MEMORY_PATH) is opened as it always was: what is asked is answered from
+    # an empty memory and a save says why it cannot be written. Refused here, every call of
+    # the session failed with nothing but the path.
+    if asked:
+        try:
+            os.stat(wanted)
+        except FileNotFoundError:
+            pass
+        if os.path.isdir(wanted):                          # a folder: saves failed and recall found nothing
+            raise IsADirectoryError(wanted)
+    if asked and wanted not in _mems and os.path.isfile(wanted):
+        try:
+            with open(wanted) as f:
+                text = f.read()
+            rows = json.loads(text) if text.strip() else []        # an empty file is a memory with no cards
+        except Exception:
+            rows = None
+        # A list is not enough: [{"id": 1, "name": "alice"}] and [1, 2, 3] were taken, and memory
+        # was written over them. A memory file is a list of cards, or an empty list.
+        if not isinstance(rows, list) or (rows and not any(isinstance(r, dict) and "signal_id" in r for r in rows)):
+            raise _NotAMemoryFile(wanted)
+    if wanted not in _mems:
+        _mems[wanted] = _build_memory(wanted)
+    _active_path = wanted
     return _mems[_active_path]
 
 
@@ -339,7 +394,159 @@ def _memory() -> DumbMemory:
     return _mems[_active_path]
 
 
+# The tools whose answer is card text or a row for each card, and so can be large. Each is told how many bytes it has,
+# which is the limit for one reply less what this server adds to it (the first reply of a session
+# carries the protocol; one after a long silence carries a reminder). The limit is on the FINISHED
+# reply: a session's first recall used to pass it by the size of the protocol.
+_SIZED = ("recall", "before_you_start", "get", "list", "drill", "cold_cards")
+
+
+def _held_lists(value, where=""):
+    """Every list of two or more items, and every object of more than twenty entries, inside a
+    reply, each with where it sits."""
+    for key, held in (value.items() if isinstance(value, dict) else enumerate(value)):
+        at = f"{where}.{key}" if where and isinstance(value, dict) else f"{where}[{key}]" if where else str(key)
+        if (isinstance(held, list) and len(held) > 1) or (isinstance(held, dict) and len(held) > 20):
+            yield at, held
+        if isinstance(held, (list, dict)):
+            yield from _held_lists(held, at)
+
+
+def _held_texts(value, where=""):
+    """Every text of more than 2,000 characters inside a reply: (where it sits, what holds it, under what)."""
+    for key, held in (value.items() if isinstance(value, dict) else enumerate(value)):
+        at = f"{where}.{key}" if where and isinstance(value, dict) else f"{where}[{key}]" if where else str(key)
+        if isinstance(held, str) and len(held) > 2000:
+            yield at, value, key, held
+        elif isinstance(held, (list, dict)):
+            yield from _held_texts(held, at)
+
+
+def _held_parts(value, where=""):
+    """Every entry of every object inside a reply: (where it sits, what holds it, under what, it)."""
+    if isinstance(value, dict):
+        for key, held in list(value.items()):
+            at = f"{where}.{key}" if where else str(key)
+            yield at, value, key, held
+            if isinstance(held, (dict, list)):
+                yield from _held_parts(held, at)
+    elif isinstance(value, list):
+        for i, held in enumerate(value):
+            if isinstance(held, (dict, list)):
+                yield from _held_parts(held, f"{where}[{i}]")
+
+
+def _cut_to_fit(out: dict, limit: int = _REPLY_LIMIT) -> dict:
+    """A reply that grows with what it was given or with the store (200 cards from candidates,
+    3,000 unknown ids echoed back, 40 agent profiles, a role with 3,000 keywords) and does not
+    size itself. Past the size a host takes in one piece, its longest list is halved, and again,
+    until it fits; the reply says which lists and by how much. What the call DID is not changed."""
+    size = lambda value: _nbytes(json.dumps(value, ensure_ascii=False))            # noqa: E731
+    if size(out) <= limit:
+        return out
+    # Cut a COPY. A reply can hold the very lists memory keeps (a role's keywords): cutting
+    # those in place shortened what was stored.
+    out, cut = json.loads(json.dumps(out, ensure_ascii=False)), {}
+    for _ in range(64):
+        found = [(size(held), at, held) for at, held in _held_lists(out)]
+        if not found:
+            break                                      # one item is itself too big: nothing to halve
+        _, at, held = max(found, key=lambda t: t[0])
+        keep = len(held) // 2
+        cut[at] = cut.get(at, 0) + len(held) - keep
+        if isinstance(held, list):
+            del held[keep:]
+        else:
+            for key in list(held)[keep:]:
+                del held[key]
+        if size({**out, "cut_to_fit": cut, "cut_note": _CUT_NOTE}) <= limit:
+            break
+    for _ in range(8):
+        # Still too big with every list halved away: one text is itself the size of a reply (an
+        # argument of 200,000 characters said back, an introduction that lists 3,000 skills).
+        over = size({**out, "cut_to_fit": cut, "cut_note": _CUT_NOTE}) - limit
+        texts = [(len(held), at, box, key) for at, box, key, held in _held_texts(out)]
+        if over <= 0 or not texts:
+            break
+        length, at, box, key = max(texts, key=lambda t: t[0])
+        keep = max(200, length - over - 200)
+        if keep >= length:
+            break
+        box[key] = box[key][:keep] + "…"
+        cut[at] = f"{length - keep} characters"
+    for _ in range(64):
+        # Still too big: the size is in a shape with no list to halve and no long text (a
+        # role sent as objects inside objects, a name of 60,000 characters). The smallest
+        # part that is big enough to make the reply fit is left out, and named.
+        over = size({**out, "cut_to_fit": cut, "cut_note": _CUT_NOTE}) - limit
+        if over <= 0:
+            break
+        parts = [(size(held) + size(key), at, box, key) for at, box, key, held in _held_parts(out)]
+        if not parts:
+            break
+        enough = [p for p in parts if p[0] >= over + 200]
+        weight, at, box, key = min(enough, key=lambda p: p[0]) if enough else max(parts, key=lambda p: p[0])
+        del box[key]
+        cut[at if len(at) <= 120 else at[:120] + "…"] = f"left out, {weight} bytes"
+    if cut:
+        out["cut_to_fit"] = cut
+        out["cut_note"] = _CUT_NOTE
+    return out
+
+
+_CUT_NOTE = ("This reply was too big to send in one piece. The lists named under cut_to_fit were cut "
+             "short by that many items, from their ends (a text, by that many characters). What the "
+             "call did is not changed. Ask for less in one call to see the rest.")
+
+
+def _extras(m, name: str, idle: float) -> dict:
+    """What this server adds to a tool's own answer. Reads only; the caller sets ``_oriented``."""
+    out = {}
+    if _oriented and idle >= REORIENT_AFTER_SECONDS:
+        out["reorientation"] = (
+            f"{int(idle // 60)} min since your last memory call — a compaction, a break, or a "
+            "new task. The rules still apply: before_you_start(doing) or recall(query) BEFORE "
+            "choosing an approach or stating what the user wants; store_signals as decisions "
+            "are made; say in one line what you recalled or saved.")
+    if not _oriented:
+        # Field report (2026-09-26): with the COMPLETE 19KB manual attached here, "do this
+        # first" was three lines inside a 30KB reply and got skipped — by an agent running the
+        # infer-first code. So orientation now carries the 2KB protocol plus ONLY what is
+        # outstanding; the manual is one call away (guidance(full=true)) and the tool
+        # descriptions carry the detail. Delivery on a truncating host is unchanged: the
+        # protocol is the survival copy, and this is a tool result, never cut.
+        outstanding = m.action_required() if hasattr(m, "action_required") else []
+        # Field report (2026-09-29): "push memory into session start". The standing rules
+        # ride on the first reply as TITLES — an agent that never asks still learns which
+        # rules exist — and their text stays one call away, because a long first reply is
+        # how setup got skipped. Not on before_you_start: that reply already has them whole.
+        rules = (m.standing_rule_titles()
+                 if name != "before_you_start" and hasattr(m, "standing_rule_titles")
+                 else {"rules": [], "more": 0})
+        out["orientation"] = {
+            "note": ("First call this session. Your operating protocol is below (your host "
+                     "may have truncated or skipped the server instructions; this is a tool "
+                     "result, so it is complete). "
+                     + ("SETUP IS OUTSTANDING — action_required lists it; do those before "
+                        "your next answer. " if outstanding else "")
+                     + ("standing_rules names the pinned rules that ALWAYS apply in this "
+                        "scope — titles only; read them with before_you_start(<your task>) "
+                        "before you plan. " if rules["rules"] else "")
+                     + "The full manual is available with guidance(full=true)."),
+            **({"action_required": outstanding} if outstanding else {}),
+            **({"standing_rules": rules["rules"]} if rules["rules"] else {}),
+            **({"standing_rules_more": rules["more"]} if rules["more"] else {}),
+            "tell_the_user": ("They cannot see tool calls, so say in ONE short line that "
+                              "memory is on and what it holds — stats()['summary'] is "
+                              "written for this. Then keep them posted the same way when "
+                              "you recall or save something."),
+            "protocol": _PROTOCOL}
+    return out
+
+
 def handle_message(msg: dict, memory=_memory) -> Optional[dict]:
+    if not isinstance(msg, dict):                          # a list, a number: nothing to answer, and no reason to stop
+        return None
     method, mid = msg.get("method"), msg.get("id")
     if method == "initialize":
         # Ship the PROTOCOL, not the whole manual. Hosts that truncate cut at ~2KB anyway, and hosts
@@ -356,21 +563,35 @@ def handle_message(msg: dict, memory=_memory) -> Optional[dict]:
         result = {"tools": TOOLS}
     elif method == "tools/call":
         params = msg.get("params") or {}
+        if not isinstance(params, dict):                   # "params": [] raised out of here, and the server ended
+            params = {}
         name, args = params.get("name"), (params.get("arguments") or {})
         try:
             m = memory()
+            global _oriented, _last_call_at
+            now = time.time()
+            idle = now - _last_call_at if _last_call_at else 0.0
+            _last_call_at = now
+            # The room a sized tool's own answer has, in bytes. These four only read, so what the
+            # server will add to their reply can be measured before they run.
+            room = (_REPLY_LIMIT - _nbytes(json.dumps(_extras(m, name, idle), ensure_ascii=False))
+                    ) if name in _SIZED else None
             if name == "store_signals":
                 out = m.store_signals(args.get("signals") or [])
             elif name == "before_you_start":
-                out = m.before_you_start(args.get("doing", ""), limit=int(args.get("limit", 5)))
+                # What is asked is text. Whatever was sent in its place is read as text (nothing for
+                # none or false), where it used to be answered with a Python error.
+                out = m.before_you_start(_text_of(args.get("doing")), limit=_whole(args.get("limit"), 5),
+                                         reply_room=room)
             elif name == "recall":
-                out = m.recall(args.get("query", ""), limit=int(args.get("limit", 5)))
+                out = m.recall(_text_of(args.get("query")), limit=_whole(args.get("limit"), 5),
+                               reply_room=room)
             elif name == "candidates":
-                out = m.candidates(args.get("query", ""))
+                out = m.candidates(_text_of(args.get("query")))
             elif name == "drill":
-                out = m.drill(args.get("summary_id", ""))
+                out = m.drill(args.get("summary_id", ""), reply_room=room)
             elif name == "get":
-                out = {"cards": m.get(args.get("ids") or [])}
+                out = m.read_cards(args.get("ids") or [], reply_room=room)
             elif name == "store_summary":
                 out = m.store_summary(args.get("text", ""), args.get("source_ids") or [],
                                       summary_id=args.get("summary_id"))
@@ -390,7 +611,9 @@ def handle_message(msg: dict, memory=_memory) -> Optional[dict]:
                                    include_older=bool(args.get("include_older", True)),
                                    include_retired=bool(args.get("include_retired", False)),
                                    contains=args.get("contains"), limit=args.get("limit"),
-                                   unlabelled=bool(args.get("unlabelled", False)))
+                                   unlabelled=bool(args.get("unlabelled", False)),
+                                   long=bool(args.get("long", False)),
+                                   offset=_whole(args.get("offset"), 0), reply_room=room)
             elif name == "relabel":
                 out = m.relabel(args.get("ids") or [], volatility=args.get("volatility"),
                                 basis=args.get("basis"))
@@ -403,9 +626,22 @@ def handle_message(msg: dict, memory=_memory) -> Optional[dict]:
             elif name == "configure":
                 out = m.configure(args)
             elif name == "use_scope":
-                switch_scope(scope=args.get("scope"), path=args.get("path"))
-                m = memory()                               # re-fetch: now the switched-to scope
-                out = {"switched": True, "path": getattr(m.store, "path", None), "stats": m.stats()}
+                try:
+                    switch_scope(scope=args.get("scope"), path=args.get("path"), asked=True)
+                    m = memory()                           # re-fetch: now the switched-to scope
+                    out = {"switched": True, "path": getattr(m.store, "path", None), "stats": m.stats()}
+                except (OSError, ValueError) as e:
+                    # A name that cannot be a file (too long, half an emoji). It used to become the
+                    # memory in use, and every call after it failed.
+                    m = memory()
+                    out = {"switched": False, "path": getattr(m.store, "path", None),
+                           "error": ("There is a file there already and it is not a memory file (or cannot "
+                                     "be read as one). It was left as it is, and the memory in use is "
+                                     "unchanged. Choose another path, or ask the user to move the file."
+                                     if isinstance(e, _NotAMemoryFile) else
+                                     f"That cannot be used as a memory file ({type(e).__name__}): a "
+                                     "shorter name, in plain letters, will do. The memory in use is "
+                                     "unchanged.")}
             elif name == "set_context_card":
                 out = m.set_context_card(args.get("agent", ""), identity=args.get("identity"),
                                          focus=args.get("focus"), priorities=args.get("priorities"),
@@ -416,64 +652,36 @@ def handle_message(msg: dict, memory=_memory) -> Optional[dict]:
                 out = m.id_card(agent=args.get("agent"), introduce=bool(args.get("introduce", False)))
             elif name == "cold_cards":
                 out = m.cold_cards(min_idle=args.get("min_idle"),
-                                   max_uses=int(args.get("max_uses", 0)),
-                                   older_than_days=args.get("older_than_days"))
+                                   max_uses=_whole(args.get("max_uses"), 0),
+                                   older_than_days=args.get("older_than_days"), reply_room=room)
             elif name == "procedure_outcome":
                 out = m.procedure_outcome(args.get("ids") or [], args.get("outcome", ""))
             else:
-                return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
-            global _oriented, _last_call_at
-            now = time.time()
-            idle = now - _last_call_at if _last_call_at else 0.0
-            _last_call_at = now
-            if _oriented and idle >= REORIENT_AFTER_SECONDS and isinstance(out, dict):
-                out["reorientation"] = (
-                    f"{int(idle // 60)} min since your last memory call — a compaction, a break, or a "
-                    "new task. The rules still apply: before_you_start(doing) or recall(query) BEFORE "
-                    "choosing an approach or stating what the user wants; store_signals as decisions "
-                    "are made; say in one line what you recalled or saved.")
-            if not _oriented and isinstance(out, dict):
+                return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool: {str(name)[:200]}"}}
+            if isinstance(out, dict):
+                out.update(_extras(m, name, idle))
                 _oriented = True
-                # Field report (2026-09-26): with the COMPLETE 19KB manual attached here, "do this
-                # first" was three lines inside a 30KB reply and got skipped — by an agent running the
-                # infer-first code. So orientation now carries the 2KB protocol plus ONLY what is
-                # outstanding; the manual is one call away (guidance(full=true)) and the tool
-                # descriptions carry the detail. Delivery on a truncating host is unchanged: the
-                # protocol is the survival copy, and this is a tool result, never cut.
-                outstanding = m.action_required() if hasattr(m, "action_required") else []
-                # Field report (2026-09-29): "push memory into session start". The standing rules
-                # ride on the first reply as TITLES — an agent that never asks still learns which
-                # rules exist — and their text stays one call away, because a long first reply is
-                # how setup got skipped. Not on before_you_start: that reply already has them whole.
-                rules = (m.standing_rule_titles()
-                         if name != "before_you_start" and hasattr(m, "standing_rule_titles")
-                         else {"rules": [], "more": 0})
-                out["orientation"] = {
-                    "note": ("First call this session. Your operating protocol is below (your host "
-                             "may have truncated or skipped the server instructions; this is a tool "
-                             "result, so it is complete). "
-                             + ("SETUP IS OUTSTANDING — action_required lists it; do those before "
-                                "your next answer. " if outstanding else "")
-                             + ("standing_rules names the pinned rules that ALWAYS apply in this "
-                                "scope — titles only; read them with before_you_start(<your task>) "
-                                "before you plan. " if rules["rules"] else "")
-                             + "The full manual is available with guidance(full=true)."),
-                    **({"action_required": outstanding} if outstanding else {}),
-                    **({"standing_rules": rules["rules"]} if rules["rules"] else {}),
-                    **({"standing_rules_more": rules["more"]} if rules["more"] else {}),
-                    "tell_the_user": ("They cannot see tool calls, so say in ONE short line that "
-                                      "memory is on and what it holds — stats()['summary'] is "
-                                      "written for this. Then keep them posted the same way when "
-                                      "you recall or save something."),
-                    "protocol": _PROTOCOL}
-            result = {"content": [{"type": "text", "text": json.dumps(out)}]}
+                # The tools that size their own reply are measured here as well. They fit card
+                # TEXT; a behaviour note with a title of 60,000 characters went out at twice that.
+                # Only get is left alone: asked for one card, it sends that card whole.
+                if name != "get":
+                    out = _cut_to_fit(out)
+            # The reply text keeps its own characters. Escaped, every accented letter and every
+            # dash cost six characters ("\\u2014"), so a reply in French ran half as long again and one
+            # in Japanese six times as long: past the size at which a host sets a reply aside in a
+            # file. The line written to the pipe below is still plain ASCII.
+            result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]}
         except Exception as e:
+            # An error says back what it could not use, and what it was handed can be any size
+            # (cold_cards(older_than_days=<60,000 characters>) was answered in 60,044).
+            said = f"Error: {e}"
             return {"jsonrpc": "2.0", "id": mid,
-                    "result": {"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True}}
+                    "result": {"content": [{"type": "text", "text": said if len(said) <= 2000 else said[:2000] + "…"}],
+                               "isError": True}}
     elif method is not None and mid is None:
         return None
     else:
-        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {str(method)[:200]}"}}
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
@@ -483,13 +691,22 @@ def serve(stdin=None, stdout=None, memory=_memory):
         line = line.strip()
         if not line:
             continue
+        # Whatever one line does, the next is still read. A line that cannot be read is passed
+        # over however the reading stopped: a number of 5,000 digits and brackets a thousand
+        # deep stop it in ways of their own, and each ended the server (review, 2026-12-27).
+        # An answer that cannot be written out is answered as any other failure is.
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError:
+        except Exception:
             continue
-        resp = handle_message(msg, memory)
-        if resp is not None:
-            stdout.write(json.dumps(resp) + "\n")
+        try:
+            resp = handle_message(msg, memory)
+            out = None if resp is None else json.dumps(resp)
+        except Exception as e:
+            out = (json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": f"Internal error: {str(e)[:200]}"}})
+                   if isinstance(msg, dict) and msg.get("id") is not None else None)
+        if out is not None:
+            stdout.write(out + "\n")
             stdout.flush()
 
 

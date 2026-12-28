@@ -8,7 +8,7 @@ Public entrypoints:
 See the README.
 """
 
-__version__ = "0.1.6"      # the plugin release; tests keep it equal to plugin/plugin.json
+__version__ = "0.1.7"      # the plugin release; tests keep it equal to plugin/plugin.json
 
 
 def __getattr__(name):

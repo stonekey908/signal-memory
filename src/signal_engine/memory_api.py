@@ -100,17 +100,22 @@ class Memory:
         return cards[:k] if k else cards
 
     def get(self, ids) -> List[str]:
-        """Fetch the full formatted content for specific card ids (and count them as used)."""
-        return self.engine.get(list(ids))
+        """Fetch the full formatted content for specific card ids (and count them as used). A
+        single id may be given on its own."""
+        return self.engine.get([ids] if isinstance(ids, str) else list(ids))
 
     def list(self, kind: Optional[str] = None, pinned: Optional[bool] = None,
              include_archived: bool = False, include_older: bool = True,
              contains: Optional[str] = None, limit: Optional[int] = None,
-             include_retired: bool = False, unlabelled: bool = False) -> dict:
-        """Browse/inspect what's stored, with optional filters. Read-only."""
+             include_retired: bool = False, unlabelled: bool = False,
+             long: bool = False, offset: int = 0) -> dict:
+        """Browse/inspect what's stored, with optional filters. ``long=True`` lists only the fact
+        cards over the guide length, longest first: the ones to split into one card per point.
+        ``offset`` starts after that many matches. Read-only."""
         return self.engine.list_cards(kind=kind, pinned=pinned, include_archived=include_archived,
                                       include_older=include_older, contains=contains, limit=limit,
-                                      include_retired=include_retired, unlabelled=unlabelled)
+                                      include_retired=include_retired, unlabelled=unlabelled,
+                                      long=long, offset=offset)
 
     def relabel(self, ids, volatility: Optional[str] = None, basis: Optional[str] = None) -> dict:
         """Set ``volatility`` (invariant|decision|external) and/or ``basis`` (seen|told|assumed) on

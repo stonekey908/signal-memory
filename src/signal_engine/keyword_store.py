@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 import uuid
 from typing import List, Optional, Sequence
@@ -79,14 +80,14 @@ class KeywordStore:
         self._last_mtime: Optional[float] = None
         self._on_disk: set = set()
         self._forgotten: set = set()
+        # Set when the file could not be read, or held cards that could not be: {"copy", "why"}.
+        # The file is copied beside itself BEFORE this session writes over it, and the memory
+        # says so. An unreadable file was read as empty and the next save replaced it (a file
+        # with merge-conflict marks in it holds every card of both sides); a card that failed
+        # to load was dropped and then gone from the file (review, 2026-12-26).
+        self.set_aside: Optional[dict] = None
         if path and os.path.exists(path):
             self._load()
-
-    def _rows_from(self, path: str):
-        try:
-            return json.load(open(path))
-        except Exception:
-            return []
 
     def _read_rows(self):
         """The rows on disk, or None when the file cannot be read as a list. None is not "empty":
@@ -122,23 +123,75 @@ class KeywordStore:
         except ValueError:
             return -1
 
+    def _keep_aside(self, why: str) -> None:
+        """Copy the file as it stands, once per version of it, and remember that it was needed."""
+        try:
+            st = os.stat(self._path)
+            if not st.st_size:
+                return                                  # an empty file holds nothing to keep
+            copy = f"{self._path}.unreadable-{st.st_mtime_ns}"
+            if not os.path.exists(copy):
+                shutil.copy2(self._path, copy)
+            self.set_aside = {"copy": copy, "why": why}
+        except OSError:
+            pass
+
+    @staticmethod
+    def _card_of(d) -> Signal:
+        """One row of the file as a card. A card an older version stored with a number where
+        text belongs (a keyword, a behaviour field) is read as text, so that it cannot stop
+        every later call. Used wherever a row is read: at a load, and when another session's
+        cards are merged in during a save."""
+        s = Signal.from_dict(d)
+        s.keywords = [k if isinstance(k, str) else str(k) for k in (s.keywords or []) if k is not None]
+        for f in ("title", "content", "description", "sentiment", "friction", "tool_choice", "interaction",
+                  "signal_id", "superseded_by", "session_ref"):
+            v = getattr(s, f, None)
+            if v is not None and not isinstance(v, str):
+                setattr(s, f, str(v))
+        # A row edited by hand: a number where a time belongs stopped recall and the briefing, a
+        # number as an id stopped every call. A time that is not text is not known; ids are text.
+        for f in ("created_at", "last_used"):
+            if not isinstance(getattr(s, f, ""), str):
+                setattr(s, f, "")
+        for f in ("wins", "fails", "fail_streak"):         # "3" stopped recall; null stopped procedure_outcome
+            v = getattr(s, f, 0)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:   # and -3 divided by nought in six tools
+                try:
+                    setattr(s, f, max(0, int(float(v))))
+                except (TypeError, ValueError, OverflowError):
+                    setattr(s, f, 0)
+        ids = getattr(s, "source_ids", None)
+        if ids is not None:
+            s.source_ids = [i if isinstance(i, str) else str(i) for i in (ids if isinstance(ids, (list, tuple)) else [ids])
+                            if i is not None]
+        return s
+
     def _take(self, rows) -> None:
         """Hold exactly what these rows say, except a card this session deleted."""
-        self._signals, max_seq = [], -1
+        self._signals, max_seq, bad = [], -1, 0
         for d in rows:
             try:
-                s = Signal.from_dict(d)                 # skip a corrupt row, don't brick the store
+                s = self._card_of(d)                    # skip a corrupt row, don't brick the store
             except Exception:
+                bad += 1
                 continue
             if s.signal_id in self._forgotten:
                 continue
             self._signals.append(s)
             max_seq = max(max_seq, self._seq_of(s.signal_id or ""))
         self._next_id = max(self._next_id, max_seq + 1)
+        if bad:
+            self._keep_aside(f"held {bad} card{'s' if bad != 1 else ''} that could not be read, "
+                             "so they are not in memory")
         self._mark()
 
     def _load(self) -> None:
-        self._take(self._rows_from(self._path))
+        rows = self._read_rows()
+        if rows is None:
+            self._keep_aside("could not be read when this session started, so memory began empty")
+            rows = []
+        self._take(rows)
 
     @property
     def path(self) -> Optional[str]:
@@ -166,7 +219,11 @@ class KeywordStore:
             # deleted card back. Skipped when we are the only writer (the stamp is unchanged), so
             # bulk ingest stays fast.
             now = self._stat()
-            rows = self._read_rows() if (now is not None and now != self._stamp) else None
+            changed = now is not None and now != self._stamp
+            rows = self._read_rows() if changed else None
+            if changed and rows is None:
+                self._keep_aside("was changed by another session into something that could not "
+                                 "be read, and has been replaced with what this session holds")
             if rows is not None:
                 there = {d.get("signal_id") for d in rows if isinstance(d, dict)}
                 gone = {s.signal_id for s in self._signals
@@ -178,7 +235,7 @@ class KeywordStore:
                     sid = d.get("signal_id") if isinstance(d, dict) else None
                     if sid and sid not in have and sid not in self._forgotten:
                         try:
-                            self._signals.append(Signal.from_dict(d))
+                            self._signals.append(self._card_of(d))
                             have.add(sid)
                         except Exception:
                             pass
