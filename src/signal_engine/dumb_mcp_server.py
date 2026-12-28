@@ -46,8 +46,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"doing": {"type": "string"},
                      "limit": {"type": "integer"}}, "required": ["doing"]}},
     {"name": "store_signals",
-     # Hosts cut a tool description at 2,048 chars (Claude Code logs "description truncated from 2662
-     # to 2048"); this one lost its last two rules for a while. The test suite now
+     # Hosts cut a tool description at 2,048 chars (Claude Code logs that it truncated one); this
+     # description ran over that and lost its last two rules for a while. The test suite now
      # fails any description over DESCRIPTION_LIMIT.
      "description": "Store what is worth remembering. signals = array of {kind:'fact'|'behavioural', title, "
                     "content, keywords[], importance 0..1, pinned?, volatility, basis, supersedes?}. ONE "
@@ -301,7 +301,7 @@ TOOLS = [
 # an orchestrator routing sub-tasks to different memories — without a restart. The on-device embedder
 # is loaded ONCE and shared across scopes (it's stateless — just the model), so switching is cheap.
 # FIRST-CALL ORIENTATION (host-agnostic delivery). The ``instructions`` channel is unreliable: some
-# hosts truncate it (measured: cut at 2,048 bytes, delivering 12.5% of the manual), some snapshot it
+# hosts truncate it (cut at 2,048 bytes, which delivered only the start of the manual), some snapshot it
 # at session start so it goes stale, and some do not surface it at all. Tool RESULTS have none of
 # those problems. So the first tool call of a process carries the operating protocol back with it,
 # once. Costs nothing until memory is actually used, and cannot be truncated away.
@@ -436,9 +436,10 @@ def _held_parts(value, where=""):
 
 
 def _cut_to_fit(out: dict, limit: int = _REPLY_LIMIT) -> dict:
-    """A reply that grows with what it was given or with the store (200 cards from candidates,
-    3,000 unknown ids echoed back, 40 agent profiles, a role with 3,000 keywords) and does not
-    size itself. Past the size a host takes in one piece, its longest list is halved, and again,
+    """A reply that grows with what it was given or with the store (a long list from candidates,
+    thousands of unknown ids echoed back, dozens of agent profiles, a role with thousands of
+    keywords) and does not size itself. Past the size a host takes in one piece, its longest
+    list is halved, and again,
     until it fits; the reply says which lists and by how much. What the call DID is not changed."""
     size = lambda value: _nbytes(json.dumps(value, ensure_ascii=False))            # noqa: E731
     if size(out) <= limit:
@@ -461,8 +462,8 @@ def _cut_to_fit(out: dict, limit: int = _REPLY_LIMIT) -> dict:
         if size({**out, "cut_to_fit": cut, "cut_note": _CUT_NOTE}) <= limit:
             break
     for _ in range(8):
-        # Still too big with every list halved away: one text is itself the size of a reply (an
-        # argument of 200,000 characters said back, an introduction that lists 3,000 skills).
+        # Still too big with every list halved away: one text is itself the size of a reply (a
+        # very long argument said back, an introduction that lists thousands of skills).
         over = size({**out, "cut_to_fit": cut, "cut_note": _CUT_NOTE}) - limit
         texts = [(len(held), at, box, key) for at, box, key, held in _held_texts(out)]
         if over <= 0 or not texts:
@@ -475,7 +476,7 @@ def _cut_to_fit(out: dict, limit: int = _REPLY_LIMIT) -> dict:
         cut[at] = f"{length - keep} characters"
     for _ in range(64):
         # Still too big: the size is in a shape with no list to halve and no long text (a
-        # role sent as objects inside objects, a name of 60,000 characters). The smallest
+        # role sent as objects inside objects, an enormous name). The smallest
         # part that is big enough to make the reply fit is left out, and named.
         over = size({**out, "cut_to_fit": cut, "cut_note": _CUT_NOTE}) - limit
         if over <= 0:
@@ -508,9 +509,9 @@ def _extras(m, name: str, idle: float) -> dict:
             "choosing an approach or stating what the user wants; store_signals as decisions "
             "are made; say in one line what you recalled or saved.")
     if not _oriented:
-        # Field report (2026-09-26): with the COMPLETE 19KB manual attached here, "do this
-        # first" was three lines inside a 30KB reply and got skipped — by an agent running the
-        # infer-first code. So orientation now carries the 2KB protocol plus ONLY what is
+        # Field report (2026-09-26): with the COMPLETE manual attached here, "do this
+        # first" was a few lines inside a very long reply and got skipped — by an agent running
+        # the infer-first code. So orientation now carries the 2KB protocol plus ONLY what is
         # outstanding; the manual is one call away (guidance(full=true)) and the tool
         # descriptions carry the detail. Delivery on a truncating host is unchanged: the
         # protocol is the survival copy, and this is a tool result, never cut.
@@ -549,7 +550,7 @@ def handle_message(msg: dict, memory=_memory) -> Optional[dict]:
     method, mid = msg.get("method"), msg.get("id")
     if method == "initialize":
         # Ship the PROTOCOL, not the whole manual. Hosts that truncate cut at ~2KB anyway, and hosts
-        # that don't were paying ~4,300 tokens every session for detail the agent rarely needs in
+        # that don't were paying for the whole manual every session, detail the agent rarely needs in
         # context. The detail stays one call away (guidance(full=true)), the protocol also rides on
         # the first tool result, and the tool descriptions carry the rest. SIGNAL_MEMORY_MANUAL=full
         # restores the old behaviour for a host that genuinely wants everything up front.
@@ -661,18 +662,18 @@ def handle_message(msg: dict, memory=_memory) -> Optional[dict]:
                 out.update(_extras(m, name, idle))
                 _oriented = True
                 # The tools that size their own reply are measured here as well. They fit card
-                # TEXT; a behaviour note with a title of 60,000 characters went out at twice that.
+                # TEXT; a behaviour note with an enormous title went out at well over a reply's size.
                 # Only get is left alone: asked for one card, it sends that card whole.
                 if name != "get":
                     out = _cut_to_fit(out)
             # The reply text keeps its own characters. Escaped, every accented letter and every
-            # dash cost six characters ("\\u2014"), so a reply in French ran half as long again and one
+            # dash cost six characters ("\\u2014"), so a reply in French ran much longer and one
             # in Japanese six times as long: past the size at which a host sets a reply aside in a
             # file. The line written to the pipe below is still plain ASCII.
             result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]}
         except Exception as e:
             # An error says back what it could not use, and what it was handed can be any size
-            # (cold_cards(older_than_days=<60,000 characters>) was answered in 60,044).
+            # (cold_cards(older_than_days=<a very long text>) was answered with all of it).
             said = f"Error: {e}"
             return {"jsonrpc": "2.0", "id": mid,
                     "result": {"content": [{"type": "text", "text": said if len(said) <= 2000 else said[:2000] + "…"}],
@@ -691,8 +692,8 @@ def serve(stdin=None, stdout=None, memory=_memory):
         if not line:
             continue
         # Whatever one line does, the next is still read. A line that cannot be read is passed
-        # over however the reading stopped: a number of 5,000 digits and brackets a thousand
-        # deep stop it in ways of their own, and each ended the server (review, 2026-12-27).
+        # over however the reading stopped: a number with thousands of digits and brackets nested
+        # very deep stop it in ways of their own, and each ended the server (review, 2026-12-27).
         # An answer that cannot be written out is answered as any other failure is.
         try:
             msg = json.loads(line)

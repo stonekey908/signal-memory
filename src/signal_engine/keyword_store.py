@@ -156,7 +156,7 @@ class KeywordStore:
                 setattr(s, f, "")
         for f in ("wins", "fails", "fail_streak"):         # "3" stopped recall; null stopped procedure_outcome
             v = getattr(s, f, 0)
-            if isinstance(v, bool) or not isinstance(v, int) or v < 0:   # and -3 divided by nought in six tools
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:   # and -3 divided by nought in many tools
                 try:
                     setattr(s, f, max(0, int(float(v))))
                 except (TypeError, ValueError, OverflowError):

@@ -1,9 +1,9 @@
 """The agent-facing OPERATING MANUAL the MCP server ships as its ``instructions``.
 
-THE HARD CONSTRAINT: hosts truncate this. Measured against Claude Code, the text arrives cut
-mid-word at 2,048 bytes — 12.5% of a 16KB manual, so the connect ritual, storing, pins and the
-whole recall section never reached the agent. Three problems reported as "bad wording" were in fact
-instructions that were never delivered.
+THE HARD CONSTRAINT: hosts truncate this. Claude Code delivers the text cut mid-word at 2,048
+bytes, which was a small part of the manual as it then stood, so the connect ritual, storing,
+pins and the whole recall section never reached the agent. Problems reported as "bad wording"
+were in fact instructions that were never delivered.
 
 So the manual is two parts:
 

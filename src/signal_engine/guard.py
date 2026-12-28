@@ -25,8 +25,8 @@ import re
 # A name, a sign, a long value. (?=...) is what must follow a name's first letter for the rest
 # to match at all: the run of letters it is in (and "-key" after api, access or private), then
 # the sign and sixteen characters of a value. Without it a long run holding the name many
-# times ("tokentokentoken...", 200,000 characters) was read to its end once for every time the
-# name is in it: two minutes for one save, and longer in the published version. A filter only:
+# times ("tokentokentoken...") was read to its end once for every time the name is in it,
+# and one save took minutes, in the published version too. A filter only:
 # it lets through every text the pattern matches.
 _ASSIGNED = (r"""(?=\w*(?:(?:(?<=api)|(?<=access)|(?<=private))-key\w*)?\s*[:=]\s*['"]?[A-Za-z0-9+/_-]{16})"""
              r"""(\w*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key|private[_-]?key)\w*"""
@@ -64,8 +64,8 @@ _SECRET_PATTERNS = [
      # {"cmd": "deploy --token=<value>"} lost the quote that closed it, and what is no longer
      # JSON cannot be read as the structure it is by the reading that follows.
      # (?=\w): and a name starts with a letter. Without it the look-ahead was run from every
-     # space of a long run of spaces, each time to the run's end: a text of 150,000 spaces
-     # took two and a half minutes (found by timing generated texts; the published pattern
+     # space of a long run of spaces, each time to the run's end, and a text that is mostly
+     # spaces took minutes (found by timing generated texts; the published pattern
      # gives up at once there).
      re.compile(r"(?i)(?<!\w)(?=\w)" + _ASSIGNED), r"\1\2[redacted]\3"),
 ]
@@ -80,7 +80,7 @@ def _redact_assigned(text: str, put: str = r"\1\2[redacted]\3"):
     whether anything was taken out.
 
     The published pattern could start anywhere, and was tried from every letter of a long run
-    (a hash dump, base64): a card holding 40,000 such characters took a minute to save. A
+    (a hash dump, base64): a card holding a long one took a long time to save. A
     match that exists from the middle of a run of letters also exists from the run's first
     letter, so the pattern is tried only where a run starts, with ONE exception, which is
     why this is a loop and not one substitution: the run's first letters can belong to the
@@ -89,9 +89,9 @@ def _redact_assigned(text: str, put: str = r"\1\2[redacted]\3"):
     after each match the pattern is tried once more exactly where that match ended.
 
     Two shorter ways were both wrong. Trying only where a run starts lost that second secret
-    (found by comparing 3.8 million random texts with the published pattern). Trying also
+    (found by comparing random texts with the published pattern). Trying also
     wherever the text turns from Latin letters to another script read a text of alternating
-    scripts ("aあaあ...", 20,000 characters) to its end ten thousand times (review, 2026-12-27)."""
+    scripts ("aあaあ...") to its end once for every turn (review, 2026-12-27)."""
     out, copied = [], 0
     m = _ASSIGNED_AT_A_RUN.search(text)
     while m:
@@ -139,8 +139,8 @@ _WORD = re.compile(r"\w")
 def _redact_key_blocks(text: str):
     """A private key: everything from the line that BEGINs one to the line that ENDs it. The
     published pattern, read only as far as the last line that can end a block: with such a
-    line ahead of them and none after, 7,000 lines that begin one were each read to the end
-    of the text (200,000 characters: ten seconds, in the published version too).
+    line ahead of them and none after, every line that begins one was read to the end of the
+    text, which took seconds on a long text, in the published version too.
 
     The last such line is looked for from the end, one place at a time. Looked for from the
     start, the way a pattern finds things one after another, a line that shares its dashes
@@ -167,7 +167,7 @@ def _redact_jwts(text: str, after=_WORD):
     "_" or "-" with a full stop between them. The published pattern is
     ``\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}`` and this reads the same
     texts. It is written out by hand because the pattern read one long run from every "eyJ" in
-    it ("eyJaaaaaaaaaa-" 14,000 times over: three seconds, in the published version too): every
+    it (slow on a long run of them, in the published version too): every
     "eyJ" in one run ends at the same place, so when the first cannot be a token none can.
 
     ``after``: what may NOT stand before the "eyJ" (a letter, digit or "_")."""
@@ -192,8 +192,8 @@ def _redact_url_credentials(text: str, after=_WORD):
     The published pattern is ``\\b([a-z][a-z0-9+.-]*://)[^\\s:/@]+:[^\\s:/@]{4,}@``, and this
     reads the same texts and writes the same result: a user and a password after "://", and
     before it a scheme that starts with a letter where a word starts. It is written out by hand
-    because the pattern read a long run of letters and dots to its end from every dot (200,000
-    such characters took 12 seconds). Two shorter fixes were both wrong: refusing to start
+    because the pattern read a long run of letters and dots to its end from every dot, which
+    was slow on a long run. Two shorter fixes were both wrong: refusing to start
     inside a run let "-postgres://admin:<password>@db" through, and a limit on the scheme's
     length would not have been the same reading (review, 2026-12-27).
 
@@ -279,14 +279,14 @@ def _redact_embedded(text: str):
     A text with no name of a secret in it is not looked at."""
     found, out, copied, skip, tries = [], [], 0, 0, 0
     # Objects opened and never closed are each read to the end of the text before the reading
-    # fails: 200 of them round 200,000 characters of nested lists took two seconds, where the
+    # fails: many of them round a long text of nested lists took seconds, where the
     # published guard, which reads no structure, takes none. So the tries that fail may read
     # the text thirty times over between them, which is thirty objects open round a secret.
     room = max(_EMBEDDED_READS * len(text), _EMBEDDED_FLOOR)
     # The collector is paused while the objects are read. What is read is a tree, with nothing
     # in it for the collector to find, but every list and object read counts towards its next
     # run, and a full run looks at everything the process holds: with the search model's
-    # library loaded, 100,000 small lists read thirty times over cost three and a half seconds
+    # library loaded, a text of many small lists read thirty times over cost seconds
     # in collector runs alone (Python 3.9 to 3.11; later versions do not run it in mid-reading).
     collecting = gc.isenabled()
     gc.disable()

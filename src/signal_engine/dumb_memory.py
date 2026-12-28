@@ -64,94 +64,81 @@ _FULL_TEXT_TOP = 3            # recall(): the best cards are the likely ANSWER; 
 # a pointer in place of its cards. So the FINISHED reply is measured, with everything in it, in
 # bytes: a byte count is never under the character count, and it also keeps text written in
 # Japanese or Russian under the token limit. History, both found by review on 2026-12-26: the
-# first cut was 240 characters INCLUDING the card's warning and date, so a relevant
-# 720-character card arrived with 56 of its own; the second counted card text only, so replies
-# still passed 50,000 and a tight briefing sent task cards with no text at all.
+# first cut counted the card's warning and date against the card's own text, so a relevant
+# card could arrive with only a few of its own words; the second counted card text only, so
+# replies still passed the host's limit and a tight briefing sent task cards with no text at all.
 _REPLY_LIMIT = 46000          # bytes of one finished reply
 _EXCERPT = 600                # chars of a card's OWN words kept when it does have to be shortened
 _MIN_SAVING = 300             # an excerpt has to save at least this, or the card stays whole: a
-                              # 601-character card "shortened" to 530 made the reply longer
+                              # card only just over the excerpt's length, "shortened", made the reply longer
 _CODE_REACH = 120             # an excerpt runs on this far to finish a command it ended inside
 _ROW_BYTES = 250              # about what a card's labels (id, title, keywords, flags) take in a reply
 _LONG_CARD_WORDS = 150        # A card over this is named in the save reply as one to split. One card,
-                              # one point: a card is matched, replaced and handed over as a unit.
-                              # Measured, same fifteen facts and nine questions: one card of 3,100
-                              # characters, three of about 1,000, fifteen of about 210 scored the same
-                              # fact 0.10, 0.36 and 0.52 when each card was read whole. Reading by
+                              # one point: a card is matched, replaced and handed over as a unit. The
+                              # same facts held in one long card match a question about any one of
+                              # them far less well than the same facts held one to a card. Reading by
                               # sentence (see _PIECE_LIMIT) recovers the match; it does not make a long
                               # card cheaper to send or possible to replace one point at a time
 _PIN_SATURATION_MIN = 8       # warn about pins only once there are enough cards for it to matter
 _PIN_SATURATION_RATIO = 0.5   # ...and at least this share of current cards is pinned
 _CLOSEST_K = 3                # when NOTHING is relevant, show only a few, clearly labelled closest
-# THE PASS MARK for meaning a memory starts with: 0.45 until 0.1.8, 0.35 since. Measured on
-# three made-up projects whose cards and questions were written from a brief, not from this
-# code (258 questions with an answer in memory, 42 off-topic or chat lines): the right card
-# came back for 212 at 0.45 and 231 at 0.35, an off-topic or chat line got a card twice at
-# either mark, and a reply that answers held 6.5 cards where it had held 4.0. By meaning alone the closest card to an
-# off-topic line scored 0.29 at most and to a chat line 0.36, while the card that answers a
-# question put in other words scored 0.39 at the middle. On the older labelled set (61 reworded
-# questions, 45 off-topic or chat lines) 47 were answered where 39 had been, and none of the 45.
+# THE PASS MARK for meaning a memory starts with: 0.45 until 0.1.8, 0.35 since. At 0.45 a
+# question put in other words than its card often scored under the mark and got no answer,
+# while the closest card to a line about nothing stored, or to a line of chat, nearly always
+# scored lower still. 0.35 lets more of the first kind through and very few of the second.
+# The price is longer replies: more cards clear the bar.
 # The marks worked out from it move with it, as they always have: a shared word backed by
 # meaning at two thirds of it, the clear winner at three quarters. ONE DOES NOT: a single
-# sentence of a long card still has to score 0.55 (``_SENTENCE_MARK_MIN``). At 0.45 a sentence
-# answered four off-topic lines of 45 on a store of 170 long cards, where the whole build at
-# 0.45 answered one; held at 0.55 it answered one again.
+# sentence of a long card still has to score 0.55 (``_SENTENCE_MARK_MIN``). There are many
+# more sentences than cards, so at a lower mark more of them pass by accident.
 _RELEVANCE_FLOOR = 0.35
 _RELEVANCE_FLOOR_BEFORE = 0.45
-# The relevance BAR (see DumbMemory._relevance). Field report, 2026-09-29: "it returns about a
-# quarter of the store for any question and always says it matched" — 7 to 15 cards of ~50, about
-# half on topic. Cause, measured on two real stores: a card passed for MENTIONING one query word
-# anywhere in its body ("run" appears somewhere in 8 of 22 cards). These set what counts instead.
+# The relevance BAR (see DumbMemory._relevance). Field report, 2026-09-29: recall returned a
+# large part of the store for any question and always said it matched, and much of what came
+# back was off topic. Cause, found on two real stores: a card passed for MENTIONING one query
+# word anywhere in its body, and a common word such as "run" is somewhere in many cards. These
+# set what counts instead.
 _BAR_BODY_WEIGHT = 0.5        # a query word only in a card's BODY is a mention: half a topical match
 _BAR_SUPPORT_SHARE = 2 / 3    # weak word evidence must be backed by meaning >= this share of
                               # relevance_floor (0.35 -> 0.23) whenever the embedder is live
 _BAR_STANDOUT_SHARE = 0.75    # A card that is clearly the BEST match by meaning passes a little under
 _BAR_STANDOUT_GAP = 0.10      # the floor: at this share of it or more, and ahead of every other current
-_BAR_STANDOUT_MIN_CARDS = 5   # card by this much. Measured on three labelled stores (106 cards, 91
-                              # answerable questions, 45 off-topic or chat lines): a reworded question
-                              # often puts the right card first at 0.34-0.44 with nothing else near
-                              # it, and the fixed floor called that a miss. With this rule 69 of 91
-                              # were answered against 61, no wrong card was let through and no
-                              # off-topic line matched (their best score was 0.29). Too few cards and
+_BAR_STANDOUT_MIN_CARDS = 5   # card by this much. A question put in other words often puts the right
+                              # card first a little under the floor with nothing else near it, and a
+                              # fixed floor called that a miss. Such a card is handed over marked, for
+                              # the reader to check. Too few cards and
                               # "ahead of the rest" means nothing, so small stores are left alone.
 _MEANING_LONG_WORDS = 120     # the embedding model reads a limited length of text (256 word pieces
                               # for the default model). A longer card had its title and keywords cut
-                              # off, because they came last: measured 0.10 against 0.34 for the same
-                              # card. Past this many words they go first.
+                              # off, because they came last, and scored far lower for it. Past this
+                              # many words they go first.
 # A SECOND LOOK, SENTENCE BY SENTENCE, WHEN NOTHING PASSED. One vector has to stand for
 # everything a card says, and the model stops reading after 256 word pieces (about 200 words).
-# Measured with the model the product uses: the same fifteen facts as one 3,100-character card
-# answered 3 of 9 questions (the model had read 38% of it), as fifteen cards 8 of 9; on three
-# labelled stores with the facts stored one, four, six, twelve and forty to a card, 39, 22, 13, 7
-# and 5 of 61 reworded questions.
+# So the more facts a card holds, the less well a question about one of them finds it, and what
+# stands past the model's reach is not matched at all.
 # The first build read every card a sentence at a time and let a sentence's score stand in for
 # the card's everywhere: in the order of the cards and in every way over the bar. A review ran
-# that on a project of 150 long cards that mention each other's subjects: 14.7 cards a question
-# where 9.8 had come back, 40% of them on the subject where 74% had been, the first recall five
-# times the work. One matching sentence says a card MENTIONS the subject, which is what the bar
+# that on a project of long cards that mention each other's subjects: more cards came back for
+# a question, far fewer of them on the subject, and the first recall cost several times the
+# work. One matching sentence says a card MENTIONS the subject, which is what the bar
 # exists to tell from being about it.
 # So the order and the usual test go by the whole card, as they always have, and sentences are
 # read only when NO card passed: when the reply would otherwise be "nothing stored is about
 # this". Then the closest long cards are read a sentence at a time, and the one card whose best
 # sentence is the closest of all is handed over, if that sentence clears the pass mark with
-# room to spare: marked as found that way, with the sentence. Each number below was chosen by
-# measurement (699 such recalls on eleven stores, 370 off-topic lines among them):
+# room to spare: marked as found that way, with the sentence. Why each limit is there:
 #   * the sentence must score ``_SENTENCE_MARGIN`` over the pass mark. There are many more
-#     sentences than cards, so more of them pass by accident. At the pass mark itself 128
-#     answers were found, 27 wrong cards handed over and 5 off-topic lines answered; at 0.10
-#     over it, 86, 4 and none. The pass mark was 0.45 then, so that is a sentence at 0.55, and
-#     that is where a sentence's mark stays now that the pass mark starts lower
+#     sentences than cards, so more of them pass by accident: at the pass mark itself a
+#     sentence handed over wrong cards and answered lines about nothing stored, and with the
+#     margin that very nearly stopped. The pass mark was 0.45 then, so that is a sentence at
+#     0.55, and that is where a sentence's mark stays now that the pass mark starts lower
 #     (``_SENTENCE_MARK_MIN``); a higher pass mark still takes it up, 0.10 over itself.
 #   * only the ``_SENTENCE_LOOK`` closest long cards are read, and ``_SENTENCE_BUDGET`` sentences
-#     in a session. Measured on one store of 164 long cards: the closest five within that
-#     allowance found 15 answers of 61, the closest ten with no allowance 16, every long card
-#     18; reading every card also answered an off-topic line by a sentence, which five and ten
-#     did not. On the smaller labelled stores five and ten gave the same answers. With no
-#     limit a review counted 6,086 texts handed to the model over 140 questions that found
-#     nothing, on 300 long cards, where the published version handed it 280.
+#     in a session. Reading more of the cards found few more answers, reading every card also
+#     answered a line about nothing stored, and with no limit a session that kept asking
+#     questions with no answer handed the model many times the text it used to.
 #   * a card of ``_SENTENCE_CARD_WORDS`` words or fewer is left alone: one vector covers it, and
-#     its short sentences are what matched by accident (five of six cards handed over on stores
-#     of short cards were wrong).
+#     its short sentences are what matched by accident.
 #   * a sentence is read without the card's title in front: with it, a weak sentence under a
 #     title that suits the question passed.
 _SENTENCE_ROOM = 1            # recall(): cards handed over on the strength of one sentence
@@ -171,7 +158,7 @@ _BAR_KEYWORD_ONLY = 0.5       # no embedder to back it up: body-only evidence mu
 _BAR_UBIQUITY_MIN_CARDS = 8   # a word on the title/keywords of MORE THAN HALF the cards (a
 _BAR_UBIQUITY_SHARE = 0.5     # project's own name) tells cards apart from nothing. Half, not a
                               # third: in a store with two big subjects each one's name sits on
-                              # ~50% of the cards and is exactly what a question is asking about
+                              # about half the cards and is exactly what a question is asking about
 _RELATED_MAX = 3              # store_signals(): titles of existing cards on the same subject
 _RELATED_BATCH_MAX = 5        # ...only for a hand-written batch, never a bulk import
 _UNCONSULTED_NAMED = 5        # the imbalance note NAMES this many unread cards, closest first
@@ -180,12 +167,12 @@ _FOLD_KEEP_IMPORTANCE = 0.7   # a fold-batch card with its OWN importance this h
 _FOLD_KEEP_USES = 2           # this often, is flagged as standing reference, not silently archived
 _BAR_COMMON_SHARE = 0.25      # a word on the title/keywords of more than a quarter of the cards (a
                               # person's name, "decision") cannot carry a match on its own: field
-                              # report 2026-10-02: a first name sat on 30% of the titles and carried matches
+                              # report 2026-10-02: a first name sat on many of the titles and carried matches
 _FOLD_MIN_AGE_HOURS = 6       # please_summarise never folds a card younger than this. Field report
-                              # 2026-10-02: the batch held a decision saved seconds earlier, and two
-                              # cards written at 10:14 were archived at 11:49
-_SUMMARY_KEYWORDS_SHOWN = 15  # a summary's manifest shows its 15 most shared keywords (they carried
-                              # 54 to 80 each, ~3,000 chars on every recall); all are kept for search
+                              # 2026-10-02: the batch held a decision saved seconds earlier, and
+                              # cards were archived soon after they were written
+_SUMMARY_KEYWORDS_SHOWN = 15  # a summary's manifest shows its most shared keywords (summaries carried
+                              # several times as many, on every recall); all are kept for search
 _POLICY_STALE_DAYS = 7        # before_you_start asks whether the role is still right after this long
 
 # The generic "what a project scope usually needs answered" slot schema. Each slot -> the
@@ -235,9 +222,9 @@ _UNIT = {"dedup_threshold", "lex_weight", "entity_weight", "recency_weight",
 # the max stacked importance (~2.2); a value that high just means "nothing derives a pin".
 _PIN_THRESHOLD_MAX = 5.0
 # The pass mark for meaning cannot go lower than this. At 0 every card tested clears the bar, so a
-# chat line ("ok") came back with fifteen cards under the words "these cards are about your query"
-# (found by review, 2026-12-26). Measured on three labelled stores, 102 cards and 45 off-topic or
-# chat lines: none of the 45 got a card at 0.30, five did at 0.25, 28 at 0.15 and all 45 at 0.05.
+# chat line ("ok") came back with a full reply of cards under the words "these cards are about
+# your query" (found by review, 2026-12-26). A little under this mark, lines about nothing
+# stored begin to get cards, and lower still nearly all of them do.
 _RELEVANCE_FLOOR_MIN = 0.30
 # Every dial is written to the settings file whenever one is set, so a file written before 0.1.8
 # holds 0.45 whether anybody chose it or not. A file says which defaults it was written under
@@ -434,8 +421,8 @@ def _manifest(s: Signal) -> dict:
     man = {"id": s.signal_id, "title": s.title,
            "keywords": [k if len(k) <= _KEYWORD_SHOWN else k[:_KEYWORD_SHOWN] + "…" for k in list(s.keywords or [])[:_KEYWORDS_SHOWN]],
            "kind": s.kind, "older": bool(s.superseded_by)}
-    if len(s.keywords or []) > _KEYWORDS_SHOWN:            # one card with 6,000 keywords made every
-        man["keywords_total"] = len(s.keywords)            # reply that carried it 90,000 bytes
+    if len(s.keywords or []) > _KEYWORDS_SHOWN:            # one card with thousands of keywords made
+        man["keywords_total"] = len(s.keywords)            # every reply that carried it far too big
     # Only carry validation evidence when it EXISTS — an unvalidated card's manifest is
     # byte-for-byte what it was before the feature, so routing/token cost is unchanged by default.
     if getattr(s, "has_outcome_evidence", False):
@@ -603,7 +590,7 @@ class DumbMemory:
         self._default_moved = {}  # dials a settings file held at an old default (see _take_config)
         self._default_told = False     # ...guidance has said so in this session
         self._default_settled = False  # ...and the settings file has been brought under them since
-        self._emb_cache = {}   # signal_id -> vector (lazy; local embed is ~5ms/card on an M2)
+        self._emb_cache = {}   # signal_id -> vector (lazy: a card is embedded when first needed)
         self._piece_cache = {}  # signal_id -> [(sentence, vector)] (see _SENTENCE_ROOM); made at the
                                 # first recall that needs them, never at a save
         self._asked = (None, None)  # the last question and its vector: one recall asks for it four times
@@ -659,8 +646,8 @@ class DumbMemory:
         # labelled CLOSEST, not relevant.
         self.relevance_floor = _clamp_dial("relevance_floor", relevance_floor)
         # 0.3 admits one-of-three ("changing the deploy pipeline" vs a deploy card) while still
-        # rejecting the measured off-topic cases, which land at 0.0 now that question words are
-        # stopwords. Set deliberately at the 1/3 boundary, not rounded up past it.
+        # rejecting questions about nothing stored, which share no counted word now that question
+        # words are stopwords. Set deliberately at the 1/3 boundary, not rounded up past it.
         self.relevance_coverage = relevance_coverage
         # HALF-LIFE DECAY (wires the formerly-dead decay.py): a card's base importance FADES with age
         # (exponential, half at `decay_half_life` age-units). Decay picks WHICH card folds (lowest
@@ -936,7 +923,7 @@ class DumbMemory:
                       for s in kept if _missing_labels(s)]
         if unlabelled:
             result["unlabelled"] = unlabelled[:_UNLABELLED_NAMED]
-            if len(unlabelled) > _UNLABELLED_NAMED:        # 400 of them made a reply of 60,000 bytes
+            if len(unlabelled) > _UNLABELLED_NAMED:        # hundreds of them made a reply too big to send
                 result["unlabelled_more"] = len(unlabelled) - _UNLABELLED_NAMED
             result["unlabelled_note"] = (
                 "Every fact needs two labels: volatility (what it depends on: invariant | decision "
@@ -1078,7 +1065,7 @@ class DumbMemory:
                 "it is pinned too. If it should no longer always apply, unpin(ids).")
         # EVERY WRITE IS ALSO A READ (field report, 2026-09-29). An agent that never recalls still
         # reads its save replies, so the reply names what memory already holds on the same subject.
-        # Titles only — full text would take a 13-char reply to ~2,250 — and behind the same
+        # Titles only — full text would make a short reply a long one — and behind the same
         # relevance bar as recall, so an unrelated store adds nothing.
         already = {o["id"] for v in (result.get("possible_supersedes") or {}).values() for o in v}
         already |= {a["old"] for a in result.get("auto_superseded") or []}
@@ -1093,8 +1080,8 @@ class DumbMemory:
         batches = self.overflow_batches()                      # pins-protected, importance-ordered
         if batches:
             batch = batches[0]
-            # Ids and titles only (field report 2026-10-02: the full cards made this reply 7,700 to
-            # 11,500 chars every time). The text is one get(source_ids) away, read only when
+            # Ids and titles only (field report 2026-10-02: the full cards made this reply very
+            # long every time). The text is one get(source_ids) away, read only when
             # summarising — not carried on a save reply that is mostly about something else.
             result["please_summarise"] = self._fold_request(batch)
         self._settle_defaults()
@@ -1154,9 +1141,8 @@ class DumbMemory:
 
         Cards FOLDED into a summary are looked at as well (0.1.8), each marked ``archived``. This
         list is how a save points at the card a changed fact replaces, and it used to look at the
-        cards to hand only. Measured on three made-up projects with 35 changed facts: a save
-        pointed at the old card 27 times of 27 while it was to hand and, in keyword search, not
-        once of 8 after it had been folded. Unpointed, the old card stays current, and recall
+        cards to hand only: a change to a fact whose old card had been folded mostly went
+        unpointed, above all in keyword search. Unpointed, the old card stays current, and recall
         hands the old value over beside the new one with nothing to tell them apart."""
         if not kept or len(kept) > _RELATED_BATCH_MAX:
             return []
@@ -1183,12 +1169,12 @@ class DumbMemory:
     def standing_rule_titles(self) -> dict:
         """The pinned rules for this scope as TITLES — what the first reply of a session carries,
         so an agent that never asks still learns which rules exist. Bodies stay one call away
-        (before_you_start / get): full text would take the first reply from ~3,700 to ~9,300
-        chars on this repo's own store, and a reply that long is how setup got skipped."""
+        (before_you_start / get): full text would make the first reply much longer on a store
+        with long rules, and a reply that long is how setup got skipped."""
         pinned = [x for x in self._hot() if self.is_pinned(x) and x.is_current and x.title]
         # A behaviour note's title is kept whole, whatever its length, and this list rides on the
-        # first reply of ANY tool: with one pinned note titled in 70,000 characters, the first
-        # get of a session was 73,000 characters long and had room for one card of the two asked
+        # first reply of ANY tool: with one pinned note under an enormous title, the first get
+        # of a session was longer than a reply may be and had room for one card of the two asked
         # for. A name is 120 characters of the title; the card is one call away.
         return {"rules": [{"id": x.signal_id, "title": x.title if len(x.title) <= 120 else x.title[:117] + "..."}
                           for x in pinned[:_ORIENT_RULES_MAX]],
@@ -1470,7 +1456,7 @@ class DumbMemory:
         The model loads at its first use. Until then an install whose model was never saved said
         "hybrid" in guidance and stats and offered the settings that only act with it; after the
         first search all three changed (review, 2026-12-26). The first fix loaded the model to
-        find out, which made the first call of every session take seven seconds and 850 MB. The
+        find out, which made the first call of every session slow and heavy on memory. The
         second asked the embedder whether its model was saved and believed a "no", which
         switched full search off for a model kept anywhere the question did not look (reviews,
         2026-12-27). So: an embedder that says its model is there is believed, and nothing is
@@ -1624,10 +1610,10 @@ class DumbMemory:
                 cos = _cosine(sv, self._emb_cache[o.signal_id])
                 ov = _jaccard(stoks, otoks)
                 # Two tiers, labelled so the agent can tell them apart (field report, Oct 2026:
-                # similarity-only matches at 0.64-0.67 were offered as supersedes and were wrong
-                # twice; the one at 0.79 was right). HIGH cosine = "likely replaces". MODERATE
+                # similarity-only matches a little over the old bar were offered as supersedes and
+                # were wrong; one well over it was right). HIGH cosine = "likely replaces". MODERATE
                 # cosine + heavy topic overlap = the changed-value path ("Fly.io" -> "Railway"
-                # scores only ~0.46 on short strings) = "same topic" — not necessarily a
+                # scores low on short strings) = "same topic" — not necessarily a
                 # replacement. Similarity-only below wiki_surface_sim is not shown at all.
                 if cos >= self.wiki_surface_sim:
                     scored.append((cos, ov, o, "likely replaces"))
@@ -1723,9 +1709,9 @@ class DumbMemory:
         return {"summary_id": summ.signal_id, "archived": len(batch), **left, **self._after_folding(), **guard}
 
     def _after_folding(self) -> dict:
-        """What a summary changed, in the numbers stats() reports. Field report 2026-10-02: "it said
-        10 cards were archived, yet stats still shows 117 cards" — true and expected, because
-        archived cards are kept, but nothing said so."""
+        """What a summary changed, in the numbers stats() reports. Field report 2026-10-02: the
+        reply said cards were archived, yet stats still showed as many cards as before. True and
+        expected, because archived cards are kept, but nothing said so."""
         cards = self.store.all_signals()
         return {"active_now": len(self._hot()),
                 "kept_total": len(cards),
@@ -1792,7 +1778,7 @@ class DumbMemory:
         life of the process, it gave no weight to words that arrived later. On keyword search,
         with more than ``narrow_k`` cards, a card saved mid-session on a new subject then scored
         0 like every other card, the shortlist fell back to the OLDEST cards, and recall said
-        nothing was stored about something saved minutes earlier (12 tries of 12). Meaning search
+        nothing was stored about something saved minutes earlier, every time it was tried. Meaning search
         hid it, because the cosine term still ranked the card.
 
         The check is the card count and the newest card's id: a save, a delete, another writer's
@@ -1861,8 +1847,8 @@ class DumbMemory:
         ``newest_among``: the cards "how new" is measured across, when that is not every card
         being ranked. Recall ranks folded cards with the cards to hand (0.1.8), and "how new" is
         still measured across the cards to hand, as it was when they were ranked alone: across
-        a whole memory, where 150 cards may lie between the first card on a subject and the
-        last two, those two were a hundredth of the weight apart and "what is the latest on X"
+        a whole memory, where many cards may lie between the first card on a subject and the
+        last two, those two were almost the same weight and "what is the latest on X"
         put the older one first (review, 2026-12-28). A folded card older than every card to
         hand counts as the oldest of them."""
         qv = None
@@ -1900,8 +1886,9 @@ class DumbMemory:
 
         # A tie goes to the card whose TITLE or KEYWORDS hold the question's words. Without meaning
         # every card that mentions a word scores alike, ties kept the order the cards were saved
-        # in, and with 30 cards mentioning "staging" the card titled "Staging" fell off the
-        # shortlist and could not come back at any limit (review, 2026-12-26). No score changes.
+        # in, and with enough cards mentioning "staging" to fill the shortlist the card titled
+        # "Staging" fell off it and could not come back at any limit (review, 2026-12-26). No
+        # score changes.
         units = _bar_words(query)
 
         def titled(s):
@@ -1932,9 +1919,9 @@ class DumbMemory:
         Returns {signal_id: {"lex", "about", "ent", "cos", "relevant"}}.
 
         ABOUT, not MENTIONS. A card's title and keywords say what it is about; its body merely
-        mentions things. Field report (2026-09-29): recall "returns about a quarter of the store for
-        any question and always says it matched". Measured on two real 22-card stores: "how do I
-        run the tests" returned nine cards because seven of them contain the word "run" somewhere.
+        mentions things. Field report (2026-09-29): recall returned a large part of the store for
+        any question and always said it matched. On two real stores "how do I run the tests"
+        brought back mostly cards that merely have the word "run" somewhere in them.
         So a query word found in the title or keywords counts in full, and one found only in the
         body counts ``_BAR_BODY_WEIGHT``. A multi-word keyword is a phrase: "first run" is about
         first runs, and does not make a card about running things.
@@ -1953,9 +1940,8 @@ class DumbMemory:
         nothing. ``ent`` is still reported; a bare shared entity no longer passes by itself (one
         shared digit used to), since an identifier is a word like any other here.
 
-        Result on the two stores, same labelled questions: cards per question 5.1 -> 2.3 and
-        6.4 -> 2.8, on topic 36% -> 80% and 47% -> 95%, every answer still found, chat lines that
-        matched 9 of 18 -> 1 of 18."""
+        Result on the two stores, with the same questions: far fewer cards for a question, most
+        of them on topic, every answer still found, and chat lines all but stopped matching."""
         if not query or not signals:
             return {}
         if self.embedder and not self._embed_failed:
@@ -2237,17 +2223,17 @@ class DumbMemory:
           8  the best cards                  -> named
           9  the ``_NEXT_BEST``, then the rules, then the best but one
                                              -> left out, and counted
-        A name is not free (about 450 bytes). When every card past the best was named before
-        any was left out, the follow-up call a reply advises returned 80 names and two cards
-        with text for 300 matching cards, and 87 names and no text for 1,000. So the best cards
-        and the twenty after them keep their text until every card past them is down to a
-        count. Leaving those out without naming any was tried too: forty matching cards then
-        came back as thirty-seven, where naming three would have shown them all
+        A name is not free. When every card past the best was named before any was left out,
+        the follow-up call a reply advises returned a long list of names and next to no text
+        when hundreds of cards matched. So the best cards and the twenty after them keep their
+        text until every card past them is down to a count. Leaving those out without naming
+        any was tried too: a few matching cards were then missing with nothing to name them,
+        where naming them would have shown them all
         (reviews, 2026-12-27).
         A rule is followed, not skimmed, so rules are named only after everything else has given
         way; the best cards are the likely answer, so they are the last to lose their text. The
-        seventh step is for a reply made mostly of labels: 200 short cards came to 100,000 bytes
-        with nothing in them to shorten. The best card of all is never left out."""
+        seventh step is for a reply made mostly of labels: a great many short cards can pass the
+        limit with nothing in them to shorten. The best card of all is never left out."""
         near, far = others[:_NEXT_BEST], others[_NEXT_BEST:]
         return ([("excerpt", x) for x in reversed(others)] + [("excerpt", x) for x in reversed(rules)]
                 + [("named", x) for x in reversed(far)] + [("left out", x) for x in reversed(far)]
@@ -2281,7 +2267,7 @@ class DumbMemory:
         """About how many bytes a card takes in a reply: whole (None), as an excerpt, as its
         name, or left out. It steers which steps are taken; the finished reply is what is
         measured. (Building the whole reply again for every card made the follow-up call a
-        reply itself advises take 10 seconds for 300 matches and a minute for 800.)"""
+        reply itself advises take far too long when hundreds of cards matched.)"""
         if how == "left out":
             return 0
         key = (s.signal_id, how)
@@ -2392,8 +2378,8 @@ class DumbMemory:
         # Best first: what "closest" and "best" mean. EVERY card to hand is ranked and put to the
         # bar, not a shortlist of them: with a shortlist of 30, recall(limit=40) stopped at 30
         # whatever matched, a card past it could not come back at any limit, and 'more' counted
-        # only the cards it had looked at (review, 2026-12-26). On the labelled questions the
-        # answers are the same either way; candidates() keeps its shortlist, which is its job.
+        # only the cards it had looked at (review, 2026-12-26). On the questions kept for testing
+        # the answers are the same either way; candidates() keeps its shortlist, which is its job.
         ranked = self._rank(query, all_hot) if query and all_hot else list(all_hot)
         place = {x.signal_id: i for i, x in enumerate(ranked)}
         ordered = wants_ordering(query)                # "what order / before / after"
@@ -2411,11 +2397,10 @@ class DumbMemory:
         # fresh gotchas away and recall then answered "nothing stored" about something that was
         # stored. They are judged by the same bar, and since 0.1.8 they stand in ONE ORDER with
         # the cards to hand. Until then a folded card came after every card to hand that cleared
-        # the bar, however well it matched. Measured on questions written from a brief, not from
-        # this code (three projects, 258 with an answer in memory, about half the cards folded): the
-        # right card stood first in the reply 146 times that way, 198 times in one order by the
-        # ranker, and 161 times by the bar's own evidence (title and keyword words, then
-        # meaning), which is how folded cards were ordered among themselves.
+        # the bar, however well it matched. In one order by the ranker the card that answers a
+        # question stands first far more often than it did that way, and more often than by the
+        # bar's own evidence (title and keyword words, then meaning), which is how folded cards
+        # were ordered among themselves.
         #
         # WHAT ONE ORDER COSTS, AND WHY NOTHING IS DONE ABOUT IT. A changed fact whose old card
         # was never marked as replaced is two current cards. While folded cards came last, the
@@ -2523,13 +2508,13 @@ class DumbMemory:
             protected, others = [], []                  # a miss carries titles only
 
         # THE SUMMARY AS THE INDEX (0.1.8). A reply used to carry up to three summaries whatever
-        # was asked, each as a list of keywords and never in its own words: about 200 tokens on
-        # every reply, on a miss too. A summary is now listed when a card folded into it cleared
+        # was asked, each as a list of keywords and never in its own words, on every reply and
+        # on a miss too. A summary is now listed when a card folded into it cleared
         # the bar, as the entry that leads to that card: what the summary says, how many cards
         # it holds, and which cards of this reply they are. The folded cards themselves are
-        # searched directly, because a summary of ten cards cannot stand for each of them: on
-        # the same questions the summary that held the answer scored the pass mark by meaning 19
-        # times of 98. A browse (no question) still lists the latest summaries.
+        # searched directly, because a summary of ten cards cannot stand for each of them: by
+        # meaning, the summary that holds the answer to a question seldom scores the pass mark
+        # itself. A browse (no question) still lists the latest summaries.
         all_summaries = self._summaries()
         in_summary = {}
         folded = from_archive | {x.signal_id for x in picked if x.archived}
@@ -2564,8 +2549,8 @@ class DumbMemory:
                     if x.signal_id in in_summary:
                         card["in_summary"] = in_summary[x.signal_id].signal_id
                 if not matched:
-                    # A miss is TITLES ONLY (field report 2026-10-02: three full cards on a miss
-                    # cost ~10,000 chars for an answer of "nothing here"). The text is one get() away.
+                    # A miss is TITLES ONLY (field report 2026-10-02: full cards on a miss made a
+                    # long reply out of an answer of "nothing here"). The text is one get() away.
                     card["relevance"] = "closest match only — NOT about your query"
                     cards.append(card)
                     continue
@@ -2691,7 +2676,7 @@ class DumbMemory:
         else:
             keep = sorted(pinned, key=lambda x: (-self.pin_importance(x), -self._seq_index(x)))
         # A rule that is also about the task is said once, as a rule, and marked there: sent
-        # twice, eight such rules took the room of every other task card (review).
+        # twice, a few such rules took the room of every other task card (review).
         render_task, protected, others, also = (
             self._recall_plan(doing, limit, elsewhere={x.signal_id for x in pinned})
             if doing else (None, [], [], set()))
@@ -2723,7 +2708,7 @@ class DumbMemory:
             # When nothing clears the bar, about_this is EMPTY rather than echoing closest-matches —
             # here they would mostly repeat standing_rules back as "closest", which is noise next
             # to a list the agent must follow anyway.
-            # The task is repeated back in brief. Whole, a description of 44,000 characters took
+            # The task is repeated back in brief. Whole, a very long description took
             # the room of every rule and card.
             return {"doing": doing if len(doing) <= _ECHO else doing[:_ECHO] + "…",
                     **({"action_required": outstanding} if outstanding else {}),
@@ -2790,8 +2775,8 @@ class DumbMemory:
         the reply holds. A card is never shortened here, since this is the call that returns a
         card whole. The ones that did not fit are named under ``not_sent`` for a second call, and
         ids the memory does not hold under ``unknown``. A card bigger than a whole reply is still
-        sent, alone. (Ten 5,000-character cards, which is what a fold asks for, came to 52,396
-        characters in one reply: past the size at which the host sets it aside in a file.)"""
+        sent, alone. (Ten long cards, which is what a fold asks for, can come to more in one
+        reply than the size at which the host sets it aside in a file.)"""
         if isinstance(ids, str):
             ids = [ids]
         ids = list(dict.fromkeys(i for i in (ids or []) if isinstance(i, str)))
@@ -2804,8 +2789,8 @@ class DumbMemory:
 
         def reply(n) -> dict:
             left = [s.signal_id for s in known[n:]]
-            # The two lists of ids are bounded too: 3,000 ids named back made a reply of 56,000
-            # characters with not one card in it.
+            # The two lists of ids are bounded too: thousands of ids named back made a reply
+            # past the limit with not one card in it.
             return {"cards": [self._card_text(s) for s in known[:n]],
                     "ids": [s.signal_id for s in known[:n]],
                     **({"not_sent": left[:_IDS_ECHOED],
@@ -2837,7 +2822,7 @@ class DumbMemory:
 
         Given ``reply_room`` (the server always gives it), one reply holds as many rows as fit
         in that many bytes. When rows are left over, ``next_offset`` says where they start: call
-        again with ``offset`` set to it. A list of about 200 cards used to pass the size at which
+        again with ``offset`` set to it. A long list of cards used to pass the size at which
         the host sets a reply aside in a file (review, 2026-12-26). Called without it, as from
         Python, the list comes in one piece as it always did."""
         needle = (contains or "").lower().strip()
@@ -3195,7 +3180,7 @@ class DumbMemory:
 
         ``cap`` clamps the result to 1.0 (right for ranking/decay, where scores live in [0,1]);
         ``cap=False`` returns the raw stacked value. The PIN decision no longer uses this at all —
-        see ``pin_importance``. Field evidence (16 of 17 cards pinned in one session): the policy
+        see ``pin_importance``. Field evidence (nearly every card of one session was pinned): the policy
         and usage boosts were turning routine facts into permanent pins, switching the lifecycle
         off without anyone deciding it. Ranking and decay resistance keep every boost; permanence
         does not."""
@@ -3256,7 +3241,7 @@ class DumbMemory:
         staple). The importance_policy boost ("what my role weights up") and the usage boost ("I
         keep retrieving this") make a card RANK higher and SURVIVE decay longer — that is what they
         are for — but they do not make it immortal. Field report, one session: persona boost + the
-        0.85 threshold pinned 16 of 17 cards; "if that pattern holds the lifecycle is switched off
+        0.85 threshold pinned nearly every card; "if that pattern holds the lifecycle is switched off
         without anyone deciding it." Uncapped, so a pin_threshold above 1.0 still bites."""
         imp = float(getattr(s, "importance_base", 0.0) or 0.0)
         if getattr(s, "is_behavioural", False):
@@ -3314,8 +3299,8 @@ class DumbMemory:
 
     def stats(self) -> dict:
         """Health/growth report — the 'when to clear out' signal for the agent/human. Storage is
-        tiny (~0.6 KB/card on disk), so disk is never the issue; this flags when the card count gets
-        big enough that cold-load embedding + per-query scan slow down (fix: hierarchical
+        tiny (little more than the cards' own text), so disk is never the issue; this flags when
+        the card count gets big enough that cold-load embedding + per-query scan slow down (fix: hierarchical
         consolidation — summarise the summaries — and/or persist embeddings)."""
         self._catch_up()                                   # reflect peers' latest writes (shared scope)
         self._check_search()
@@ -3461,7 +3446,7 @@ class DumbMemory:
     def action_required(self) -> list:
         """The unmissable to-do list: plain instructions, FIRST RUN guidance first, empty when nothing
         is outstanding. Field evidence (twice): an agent read guidance() and still skipped setup when
-        the instruction was one entry among many, or was surrounded by 30KB of manual. So this is
+        the instruction was one entry among many, or was surrounded by the whole manual. So this is
         short, top-level, and repeated on every surface an agent actually reaches for."""
         items = [i["do"] for i in self._outstanding()]
         if self._first_run():
@@ -3555,7 +3540,7 @@ class DumbMemory:
         you_should += you_should_always()
         # Anything urgent goes at the TOP LEVEL, not buried in a list. Field evidence: an agent read
         # guidance(), named itself, and STILL never set an importance_policy — the very gap this all
-        # started with. you_should[0] said to; it was one entry among twelve. action_required is the
+        # started with. you_should[0] said to; it was one entry among many. action_required is the
         # unmissable version, present only when something actually needs doing.
         action_required = self.action_required()
         first_run = self._first_run()

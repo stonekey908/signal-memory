@@ -108,7 +108,7 @@ _STOP = set(
     # "what is the capital of France" shared a token with a card about sabotage runners, and
     # "change impact when a new asset arrives" scored a PERFECT lexical match on "when" alone
     # (the IDF mass is normalised over query tokens present in the store, so one incidental
-    # common word can be 100% of it). Measured on a real 20-card store.
+    # common word can be all of it). Seen on a real store.
     "what when where which why who whom whose whether".split()
 )
 
@@ -130,9 +130,9 @@ def _tokens(text):
 
 # --- the relevance BAR's own vocabulary ----------------------------------------------------------
 # Used ONLY by DumbMemory._relevance (the pass/fail bar). Ranking, dedup and the wiki-loop keep
-# using _tokens/_STOP untouched, so none of them move. Measured on real chat lines: "Yes off
+# using _tokens/_STOP untouched, so none of them move. Seen on real chat lines: "Yes off
 # you go" cleared the bar on 'yes'/'off', and "agree on all of the above please go ahead on 1,2,3
-# and 4" matched five cards on 'all'/'agree' plus the single digits. Grammar and conversation words
+# and 4" matched several cards on 'all'/'agree' plus the single digits. Grammar and conversation words
 # only — nothing here can be a card's subject.
 _BAR_FILLER = frozenset(
     "yes yeah yep nope okay thanks thank please all but not off also just really very then than too "
@@ -181,7 +181,7 @@ def _is_standing_query(query: str) -> bool:
     """A query made only of orientation words ("standing decisions rules preferences") asks for the
     standing rules, not for cards that happen to contain those words. Field report 2026-10-02: that
     exact query, which session-start instructions tell agents to run, returned one old data-model
-    decision from a store with 11 pinned rules."""
+    decision from a store with many pinned rules."""
     words = _bar_words(query)
     return bool(words) and words <= _STANDING_WORDS
 
