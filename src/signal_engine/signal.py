@@ -229,8 +229,8 @@ def behavioural_signal(
 
 # --- shared renderers and the keyword fallback ------------------------------------------------------
 # These live here, on the leaf module, so the PRODUCT server (dumb_mcp_server -> dumb_memory ->
-# keyword_store) can use them without importing anything else. The plugin ships only the
-# product modules.
+# keyword_store) can use them without importing anything else. Only the product
+# modules ship to users.
 
 def signal_text(s: Signal) -> str:
     """The text we embed / keyword-match for a signal (title + description + content + meta)."""

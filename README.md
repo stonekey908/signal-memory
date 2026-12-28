@@ -88,28 +88,6 @@ Memory has about twenty settings, such as how much stays to hand and how strict 
 These are guard rails for a helpful agent, not a security boundary: your agent can read and edit the
 files in your project, memory files included.
 
-## Another way: the Claude Code plugin
-
-The same memory is also available as a plugin:
-
-```text
-/plugin marketplace add stonekey908/signal-memory
-/plugin install signal-memory@signal-engine
-```
-
-The plugin installs and downloads nothing, so it needs no uv, only Python 3.10 or newer as `python3`.
-The price is that it starts with **matching by words and names only**. To match by meaning as well:
-
-1. Install the library for the `python3` the plugin uses:
-   `python3 -m pip install --user sentence-transformers`
-2. Save the model once:
-   `python3 -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"`
-3. Turn on **Full search** in the plugin's settings (`/plugin`), and start a new session.
-
-If step 1 answers "externally-managed-environment", as Homebrew's Python does, use the two commands at
-the top instead. Use one way or the other, not both: they share each project's memory, and your agent
-would see every tool twice.
-
 ## Troubleshooting
 
 - **Is it matching by meaning?** Ask your agent "is memory using full search?". If the model could not
@@ -131,8 +109,7 @@ claude mcp remove signal-memory --scope user
 uv tool uninstall signal-memory
 ```
 
-For the plugin: `/plugin uninstall signal-memory@signal-engine`. Your memory files are not touched;
-delete the `.signal_engine` folders yourself if you want them gone. The saved model is in
-`~/.cache/huggingface`.
+Your memory files are not touched; delete the `.signal_engine` folders yourself if you want them
+gone. The saved model is in `~/.cache/huggingface`.
 
 Licence: MIT.

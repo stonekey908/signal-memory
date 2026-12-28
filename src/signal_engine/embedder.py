@@ -2,7 +2,7 @@
 
 ``MockEmbedder`` (deterministic, no key) for tests; ``LocalEmbedder`` (on-device, no key) for the
 product. Same interface, swap freely. This module must stay free of API clients and credentials:
-it ships in the plugin.
+it ships to users.
 """
 
 from __future__ import annotations

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "signal-memory"
-version = "0.1.9"
-description = "Long-term memory for AI coding agents. Runs locally, extensively tested."
+version = "0.2.0"
+description = "Long-term memory for AI coding agents: a local MCP server that recalls by meaning."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -17,7 +17,7 @@ signal-memory-mcp = "signal_engine.dumb_mcp_server:main"
 
 [project.optional-dependencies]
 # Search by meaning, not just words: a small on-device model, run locally. The install command in
-# the README includes it. The Claude Code plugin never installs it by itself.
+# the README includes it.
 local = ["sentence-transformers>=2.2"]
 
 [tool.setuptools.packages.find]

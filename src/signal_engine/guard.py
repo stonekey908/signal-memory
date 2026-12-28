@@ -1,6 +1,6 @@
 """The key guard: credentials are taken out of anything that is about to be written.
 
-Part of the product: it ships in the plugin, and imports nothing outside it."""
+Part of the product: it ships to users, and imports nothing outside it."""
 
 from __future__ import annotations
 

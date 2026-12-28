@@ -1,7 +1,7 @@
 """Words: how a text is cut into words for ranking, for the relevance bar and for telling a
 restatement from a change.
 
-Part of the product: it ships in the plugin, and imports nothing outside it. Two vocabularies
+Part of the product: it ships to users, and imports nothing outside it. Two vocabularies
 live here on purpose and must stay apart: ``_tokens`` and ``_STOP`` feed ranking, the near-copy
 check and the living-card loop; ``_bar_words``, ``_BAR_FILLER`` and ``_stem`` feed the
 relevance bar only. A word added to one does nothing for the other."""

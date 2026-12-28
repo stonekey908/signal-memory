@@ -1,6 +1,6 @@
 """Dates: the first date a card's text gives, and the day a card was saved.
 
-Part of the product: it ships in the plugin, and imports nothing outside it."""
+Part of the product: it ships to users, and imports nothing outside it."""
 
 from __future__ import annotations
 

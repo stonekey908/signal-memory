@@ -1,6 +1,6 @@
 """Intake: a card as it was sent, put into the form a save expects, whatever was sent.
 
-Part of the product: it ships in the plugin, and imports nothing outside it."""
+Part of the product: it ships to users, and imports nothing outside it."""
 
 from __future__ import annotations
 
