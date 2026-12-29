@@ -52,7 +52,9 @@ class MockEmbedder:
 class LocalEmbedder:
     """Fully-local, offline embedder via sentence-transformers.
 
-    No API key, no network, runs on your own machine. Default ``all-MiniLM-L6-v2`` is small (~90MB,
+    No API key, runs on your own machine. The model is downloaded once; a saved copy is loaded from
+    its own folder, because loading it by name makes the library ask the site it came from about its
+    files every time, and wait when that site is busy. Default ``all-MiniLM-L6-v2`` is small (~90MB,
     384-dim) and fast. The model loads lazily on first use so importing this module stays cheap
     and keyless. Requires the sentence-transformers package (the ``local`` extra).
 
@@ -70,7 +72,14 @@ class LocalEmbedder:
     def _ensure(self):
         if self._model is None:
             from sentence_transformers import SentenceTransformer
-            self._model = SentenceTransformer(self.model_name)
+            folder = self._saved_in()
+            if folder and self._complete(folder):          # everything is here: nothing to ask anybody
+                try:
+                    self._model = SentenceTransformer(folder)
+                except Exception:                          # a damaged copy: load it the usual way below
+                    self._model = None
+            if self._model is None:
+                self._model = SentenceTransformer(self.model_name)
             self.dim = self._model.get_sentence_embedding_dimension()
         return self._model
 
@@ -117,6 +126,18 @@ class LocalEmbedder:
         except Exception:                                  # whatever the files hold: "no" is found out by loading
             return False
 
+    @staticmethod
+    def _complete(folder: str) -> bool:
+        """Are the files here that the library does not miss when they are gone? Without its settings
+        for long texts, or without its words, a model still loads and gives other vectors. A copy that
+        lacks one is loaded by name, which fetches what is missing."""
+        import os
+        try:
+            return all(os.path.getsize(os.path.join(folder, name)) > 0
+                       for name in ("sentence_bert_config.json", "tokenizer.json"))
+        except OSError:
+            return False
+
     def saved(self) -> bool:
         """Is the model known to be on this machine, weights and all? Looked up where models are
         kept, by reading folders and nothing else: no library is loaded to answer. A folder
@@ -126,11 +147,13 @@ class LocalEmbedder:
         looked", never "not there": the caller then finds out by using it. (A folder with its
         settings and no weights is not a saved model: one such said "hybrid" until the first
         search failed.)"""
+        return self._model is not None or self._saved_in() is not None
+
+    def _saved_in(self) -> Optional[str]:
+        """The folder that holds the saved model, or None if it is not where ``saved`` looks."""
         import os
-        if self._model is not None:
-            return True
         if os.path.isdir(self.model_name):
-            return self._model_in(self.model_name)
+            return self.model_name if self._model_in(self.model_name) else None
         env = os.environ
         cache = (env.get("SENTENCE_TRANSFORMERS_HOME") or env.get("HF_HUB_CACHE") or env.get("HUGGINGFACE_HUB_CACHE")
                  or os.path.join(env.get("HF_HOME") or os.path.join(env.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
@@ -139,9 +162,10 @@ class LocalEmbedder:
         try:
             repo = os.path.join(cache, "models--" + name.replace("/", "--"))
             with open(os.path.join(repo, "refs", "main")) as f:        # which copy the library will load
-                return self._model_in(os.path.join(repo, "snapshots", f.read().strip()))
+                folder = os.path.join(repo, "snapshots", f.read().strip())
+            return folder if self._model_in(folder) else None
         except (OSError, ValueError):                      # not there, or not text
-            return False
+            return None
 
     def embed(self, texts: List[str]) -> List[List[float]]:
         if not texts:

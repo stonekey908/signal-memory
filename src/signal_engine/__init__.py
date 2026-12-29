@@ -8,7 +8,7 @@ Public entrypoints:
 See the README.
 """
 
-__version__ = "0.2.0"      # the release; a test keeps it equal to the published pyproject.toml
+__version__ = "0.2.1"      # the release; a test keeps it equal to the published pyproject.toml
 
 
 def __getattr__(name):

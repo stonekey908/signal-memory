@@ -20,10 +20,10 @@ session, like any file it reads.
 
 The install command in the README has uv download the program from GitHub and its libraries from the
 Python package index. The first search downloads the `all-MiniLM-L6-v2` model (about 90 MB) from
-Hugging Face, huggingface.co. After that, the model library still asks huggingface.co about the
-model's files each time it loads the model. That request carries the model's name and the versions of
-the software asking, and nothing from your memory. To stop it once the model is saved, add
-`--env HF_HUB_OFFLINE=1` to the `claude mcp add` command.
+Hugging Face, huggingface.co. That request carries the model's name, the versions of the software
+asking and, with newer versions of the model library, the name of the AI assistant that started it.
+It carries nothing from your memory. Once the model is saved, it is loaded from your own disk and
+huggingface.co is not contacted again, unless a file of the saved model is missing or damaged.
 
 ## What the server can see
 
